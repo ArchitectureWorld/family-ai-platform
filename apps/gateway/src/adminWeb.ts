@@ -99,6 +99,7 @@ export function registerAdminWeb(
     "admin-workspace.js",
     "text/javascript; charset=utf-8"
   );
+  registerTextAsset(app, "/admin/assets/admin-dispatch.js", "admin-dispatch.js", "text/javascript; charset=utf-8");
   registerTextAsset(
     app,
     "/admin/assets/admin-pairing.js",

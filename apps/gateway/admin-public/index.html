@@ -50,6 +50,7 @@
             系统工作台
           </button>
           <button class="admin-page-button" data-admin-page="devices" type="button" aria-selected="false">设备管理</button>
+          <button class="admin-page-button" data-admin-page="dispatch" type="button" aria-selected="false" hidden>派单管理</button>
         </nav>
         <div id="admin-members-page">
           <p class="eyebrow">家庭控制台</p>
@@ -58,6 +59,7 @@
           <div id="member-management-root"></div>
         </div>
         <section id="admin-devices-page" aria-label="家庭音箱状态" hidden></section>
+        <section id="admin-dispatch-page" aria-label="规则与派单" hidden></section>
         <div id="admin-workspace-page" hidden>
           <section
             class="agent-monitor compact"
@@ -69,7 +71,7 @@
             class="admin-agent-workspace"
             id="admin-agent-workspace"
             data-agent-workspace
-            aria-label="朱宁与 Codex 系统工作台"
+            aria-label="家庭管家与 Codex 系统工作台"
           ></section>
         </div>
       </section>

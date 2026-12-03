@@ -1,3 +1,4 @@
+import { createDispatchPanel } from "./admin-dispatch.js";
 import { createSpeakerMonitor } from "./admin-speakers.js";
 import {
   ADMIN_CLEAN_PATH,
@@ -35,6 +36,11 @@ let activePairingTimer = null;
 let activePairingDismissal = null;
 let activeWorkspace = null;
 let activeSpeakers = null;
+let activeDispatch = null;
+const dispatchPage = document.querySelector("#admin-dispatch-page");
+const dispatchButton = document.querySelector('[data-admin-page="dispatch"]');
+function closeDispatch(){activeDispatch?.destroy();activeDispatch=null;}
+
 const devicesPage = document.querySelector("#admin-devices-page");
 function destroySpeakerMonitor() {
   activeSpeakers?.destroy();
@@ -52,6 +58,8 @@ export function showAdminState(name) {
   if (name !== "management") {
     destroyAdminWorkspace();
     destroySpeakerMonitor();
+    closeDispatch();
+    if(dispatchButton)dispatchButton.hidden=true;
     activeManagementApi = null;
   }
   applyAdminShellState(adminShell, name);
@@ -61,10 +69,14 @@ export function showAdminState(name) {
 }
 
 function showAdminPage(name) {
-  if (!["members", "workspace", "devices"].includes(name)) {
+  if (!["members", "workspace", "devices", "dispatch"].includes(name)) {
     throw new Error("ADMIN_PAGE_INVALID");
   }
   devicesPage.hidden = name !== "devices";
+  dispatchPage.hidden = name !== "dispatch";
+  if(name==="dispatch"){
+    if(!activeDispatch&&activeManagementApi)activeDispatch=createDispatchPanel({root:dispatchPage,api:activeManagementApi});
+  }else closeDispatch();
   if (name === "devices" && activeSpeakers === null && activeManagementApi) {
     activeSpeakers = createSpeakerMonitor({
       root: devicesPage,
@@ -459,6 +471,10 @@ async function renderManagement(credential, persistenceWarning = "") {
   destroyAdminWorkspace();
   destroySpeakerMonitor();
   activeManagementApi = api;
+  if(dispatchButton)void api.dispatchPilot().then(()=>{
+    if(activeManagementApi===api)dispatchButton.hidden=false;
+  }).catch(()=>{});
+
   const [context, memberResult] = await Promise.all([
     api.context(),
     api.members()

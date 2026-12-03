@@ -928,3 +928,27 @@ button:disabled {
 .speaker-details dt { color: #4b6052; }
 .speaker-details dd { margin: 0; overflow-wrap: anywhere; }
 .admin-page-navigation { flex-wrap: wrap; }
+
+.dispatch-actions {display:flex;align-items:end;gap:.8rem;flex-wrap:wrap;margin-block:1rem;}
+.dispatch-actions label {display:grid;gap:.35rem;}
+.dispatch-graph {display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.65rem;list-style:none;padding:0;margin-block:1.25rem;}
+.dispatch-graph li,.dispatch-jobs li {display:grid;gap:.3rem;border:1px solid currentColor;border-radius:.65rem;padding:.75rem;}
+.dispatch-graph [data-dispatch-status="blocked"] {border-color:#bb4c47;}
+.dispatch-graph [data-dispatch-status="ready"] {border-color:#477f74;}
+.dispatch-graph [data-dispatch-status="pending"] {border-style:dashed;}
+.dispatch-graph span,.dispatch-jobs span {font-size:.88em;}
+.dispatch-jobs {list-style:none;padding:0;display:grid;gap:.4rem;}
+.dispatch-jobs code {overflow-wrap:anywhere;}
+#admin-dispatch-page[hidden], [data-admin-page="dispatch"][hidden] {display:none;}
+.dispatch-actions :is(button,select), .dispatch-jobs button, #admin-dispatch-page > button {
+  font:inherit;color:inherit;border:1px solid #b2c2ba;background:#f5f8f5;border-radius:.55rem;padding:.45rem .65rem;
+}
+.dispatch-actions button[type=submit] {background:#23543e;border-color:#23543e;color:white;}
+.dispatch-actions button:disabled {opacity:.5;}
+.dispatch-graph {gap:1.15rem;}
+.dispatch-graph li {position:relative;}
+.dispatch-graph li:not(:last-child)::after {position:absolute;content:"→";right:-1.06rem;top:40%;color:#567164;}
+.dispatch-graph li[data-dispatch-status=blocked]::after {color:#bb4c47;content:"×";}
+.dispatch-jobs button {text-align:left;cursor:pointer;}
+.dispatch-jobs button[aria-pressed=true] {border-color:#477f74;background:#dbeae2;}
+@media(max-width:600px){.dispatch-graph {grid-template-columns:1fr;}.dispatch-graph li:not(:last-child)::after {content:"↓";right:50%;top:auto;bottom:-1.15rem;}}

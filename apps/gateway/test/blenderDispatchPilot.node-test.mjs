@@ -1,0 +1,82 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { createBlenderDispatch } from "../src/blenderDispatchPilot.mts";
+
+const family="family:pilot", admin="person:owner", device="blender-linux";
+function setup(){
+ const db=new DatabaseSync(":memory:");
+ let time=Date.parse("2026-12-02T02:00:00Z");
+ const p=createBlenderDispatch(db,{family,now:()=>time});
+ return {p, tick:(ms)=>{time+=ms;}};
+}
+test("publication is not Hermes acknowledgement; each new task uses current live policy",()=>{
+ const {p}=setup();
+ assert.equal(p.view().active,null);
+ const v1=p.publish({expected:0,mode:"route",actor:admin});
+ assert.equal(p.view().hermesVersion,null);
+ p.heartbeat(true);
+ const first=p.submit("acceptance-01");
+ assert.equal(first.state,"queued");
+ assert.equal(first.ruleVersion,1);
+ assert.equal(p.view().hermesVersion,1);
+ const claim=p.claim(); assert.equal(claim.id,first.id);
+ const v2=p.publish({expected:v1.version,mode:"pause",actor:admin});
+ assert.equal(v2.version,2);
+ assert.equal(p.view().hermesVersion,1);
+ assert.equal(p.get(first.id).state,"running");
+ const second=p.submit("acceptance-02");
+ assert.equal(second.state,"waiting");
+ assert.equal(second.reason,"rule-paused");
+ assert.equal(p.view().hermesVersion,2);
+ assert.equal(p.claim(),null);
+ const result={ok:true,sha256:"f".repeat(64),bytes:1250,objects:1,version:"5.3.0"};
+ const saved=p.finish(first.id,claim.lease,result);
+ assert.equal(saved.state,"completed"); assert.equal(saved.ruleVersion,1);
+ assert.equal(saved.result.objects,1);
+ assert.equal(p.submit("acceptance-01").id,first.id);
+ const back=p.publish({expected:2,restore:1,actor:admin});
+ assert.equal(back.version,3);
+ assert.equal(p.submit("acceptance-03").ruleVersion,3);
+});
+test("no implicit routing, stale heartbeat and revision conflict fail closed",()=>{
+ const {p,tick}=setup();
+ assert.equal(p.submit("acceptance-00").reason,"no-active-rule");
+ p.publish({expected:0,mode:"route",actor:admin});
+ assert.throws(()=>p.publish({expected:0,mode:"pause",actor:admin}),/version-conflict/);
+ assert.equal(p.submit("acceptance-01").reason,"worker-unavailable");
+ p.heartbeat(true);const job=p.submit("acceptance-02");
+ assert.equal(job.device,device);
+ tick(30_001);assert.equal(p.claim(),null);
+ assert.equal(p.submit("acceptance-03").reason,"worker-unavailable");
+ p.heartbeat(true);const claim=p.claim();
+ assert.throws(()=>p.finish(claim.id,"wrong",{ok:false}),/lease-invalid/);
+ assert.equal(p.get(claim.id).state,"running");
+});
+test("a route change before claim does not silently dispatch an older queued request",()=>{
+ const {p}=setup();p.heartbeat(true);
+ p.publish({expected:0,mode:"route",actor:admin});
+ const old=p.submit("acceptance-01");
+ p.publish({expected:1,mode:"pause",actor:admin});
+ assert.equal(p.claim(),null);
+ assert.equal(p.get(old.id).state,"waiting");
+ assert.equal(p.get(old.id).reason,"rule-changed-before-start");
+});
+test("one scoped change pauses only 助理甲 and preserves peers, request ids and status boundaries",()=>{
+ const {p}=setup();
+ const steward={gateway:"family",profile:"zhuning"}, yutu={gateway:"personal",profile:"zzh"}, peer={gateway:"personal",profile:"nsy"};
+ p.heartbeat(true);p.publish({expected:0,mode:"route",actor:admin});
+ const a=p.submit("same-job-id",yutu), b=p.submit("same-job-id",peer);
+ assert.notEqual(a.id,b.id);
+ assert.equal(p.get(a.id,peer),null);
+ assert.equal(p.claim().id,a.id);
+ p.publish({expected:1,mode:"pause",scope:{kind:"profile",...yutu},actor:admin});
+ assert.equal(p.get(a.id,yutu).state,"running");
+ assert.equal(p.get(b.id,peer).state,"queued");
+ assert.equal(p.submit("yutu-next",yutu).reason,"rule-paused");
+ assert.equal(p.submit("peer-next",peer).reason,"rule-allow");
+ assert.equal(p.submit("steward-next",steward).reason,"rule-allow");
+ assert.equal(p.view().observations.find(x=>x.profile==="zzh").version,2);
+ p.publish({expected:2,restore:1,actor:admin});
+ assert.equal(p.submit("yutu-retry-new",yutu).reason,"rule-allow");
+});

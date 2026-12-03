@@ -1,0 +1,10 @@
+name: family_blender_dispatch
+version: 0.1.0
+description: Submit and check the fixed Family AI Blender acceptance task on blender-linux
+kind: standalone
+provides_tools:
+  - family_blender_submit
+  - family_blender_status
+requires_env:
+  - FAMILY_DISPATCH_URL
+  - FAMILY_DISPATCH_HERMES_TOKEN

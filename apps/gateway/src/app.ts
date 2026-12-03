@@ -1,3 +1,6 @@
+import { createBlenderDispatch } from "./blenderDispatchPilot.mjs";
+import { registerBlenderDispatchRoutes } from "./blenderDispatchRoutes.mjs";
+import { requireEntryRequest } from "./entrySessionAuth.js";
 import { registerSpeakerMonitorRoutes } from "./speakerMonitorRoutes.js";
 import type { SpeakerMonitorConfig } from "./speakerMonitor.js";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
@@ -84,6 +87,7 @@ import {
 export type GatewayMode = "test" | "development" | "production";
 
 export interface BuildGatewayAppOptions {
+  blenderDispatchPilot?: { familyRef:string; hermesToken:string; workerToken:string; hermesProfiles?:Array<{gateway:string;profile:string;label:string;token:string}> };
   speakerMonitor?: SpeakerMonitorConfig;
   databasePath: string;
   databaseOpenRequest: GatewayDatabaseOpenRequest;
@@ -264,6 +268,7 @@ export async function buildGatewayApp(options: BuildGatewayAppOptions) {
     throw new Error("Admin Preview persistence requires both path and origin");
   }
 
+  if (options.mode === "production" && options.blenderDispatchPilot) throw new Error("BLENDER_PILOT_REQUIRES_ISOLATED_GATEWAY");
   const app = Fastify({ logger: false });
   app.get("/favicon.ico", async (_request, reply) => reply.code(204).send());
   const attachmentStorage = new AttachmentStorage(
@@ -505,6 +510,18 @@ export async function buildGatewayApp(options: BuildGatewayAppOptions) {
     now
   });
   registerSpeakerMonitorRoutes(app, { entryAuthenticator, now, ...(options.speakerMonitor ? { config: options.speakerMonitor } : {}) });
+  if (options.blenderDispatchPilot) {
+    const pilot=options.blenderDispatchPilot;
+    registerBlenderDispatchRoutes(app, {
+      service:createBlenderDispatch(db,{family:pilot.familyRef,now:()=>now().getTime()}),
+      hermesToken:pilot.hermesToken,workerToken:pilot.workerToken,
+      ...(pilot.hermesProfiles?{hermesProfiles:pilot.hermesProfiles}:{}),
+      admin:request=>{
+        const actor=requireEntryRequest(request,entryAuthenticator,"family_admin");
+        return actor.family.familyRef===pilot.familyRef ? actor.person.personRef : null;
+      }
+    });
+  }
   registerAdminWorkspaceRoutes(app, {
     workspace: adminWorkspaceRepository,
     repository: chatWorkRepository,

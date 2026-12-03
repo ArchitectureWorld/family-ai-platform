@@ -33,17 +33,17 @@ const AGENT_PUBLIC_PROBLEMS = new Set([
 const APPROVED_ADMIN_AGENTS = Object.freeze([
   Object.freeze({
     agentRef: "agent:hermes-jarvis",
-    displayName: "朱宁",
+    displayName: "家庭管家",
     system: true
   }),
   Object.freeze({
     agentRef: "agent:hermes-zzh",
-    displayName: "于途",
+    displayName: "助理甲",
     system: false
   }),
   Object.freeze({
     agentRef: "agent:hermes-nsy",
-    displayName: "乔晶晶",
+    displayName: "助理乙",
     system: false
   })
 ]);
@@ -468,6 +468,12 @@ export function createAdminApi({
   }
 
   return Object.freeze({
+    dispatchPilot({signal}={}) {
+      return request("/api/v1/admin/dispatch-pilot",{signal});
+    },
+    publishDispatchPolicy(body) {
+      return request("/api/v1/admin/dispatch-pilot/publish",{method:"POST",body});
+    },
     async speakers({ signal } = {}) {
       const value = await request("/api/v1/admin/speakers", { signal });
       try { return normalizeSpeakerResponse(value); }
