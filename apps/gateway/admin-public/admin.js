@@ -1,3 +1,6 @@
+import { createDshModelSettings } from "./admin-dsh-models.js";
+import { createProviderCostsMonitor } from "./admin-provider-costs.js";
+import { adminLoginState, showAdminAccountForm } from "./admin-login.js";
 import { createSpeakerMonitor } from "./admin-speakers.js";
 import {
   ADMIN_CLEAN_PATH,
@@ -6,7 +9,7 @@ import {
 } from "./admin-entry.js";
 import { AdminApiError, createAdminApi } from "./admin-api.js";
 import { applyAdminShellState } from "./admin-layout.js";
-import { renderMemberAgentControls } from "./admin-agents.js";
+import { renderMemberAgentControls, statusDot, agentDotState, bindCardDisclosure, createMemberCountRefresh, appendAgentDiagnostics } from "./admin-agents.js";
 import { createAdminWorkspace } from "./admin-workspace.js";
 import {
   createPairingDismissalGuard,
@@ -24,23 +27,80 @@ const adminShell = document.querySelector(".admin-shell");
 const setupRoot = document.querySelector("#family-setup-root");
 const summaryRoot = document.querySelector("#family-summary");
 const membersRoot = document.querySelector("#member-management-root");
-const activationForm = document.querySelector("#admin-activation-form");
-const activationCodeInput = document.querySelector("#admin-activation-code");
-const activationFeedback = document.querySelector("#admin-activation-feedback");
 const adminPageButtons = [...document.querySelectorAll("[data-admin-page]")];
 const membersPage = document.querySelector("#admin-members-page");
+const overviewPage = document.querySelector("#admin-overview-page");
 const workspacePage = document.querySelector("#admin-workspace-page");
 let activePairingDialog = null;
 let activePairingTimer = null;
 let activePairingDismissal = null;
 let activeWorkspace = null;
 let activeSpeakers = null;
+let activeDshModels = null;
+const dshModelsPage = document.querySelector("#admin-dsh-models-page");
+function destroyDshModelSettings() { activeDshModels?.destroy(); activeDshModels = null; }
+let activeProviderCosts = null;
+const providerCostsPage = document.querySelector("#admin-provider-costs-page");
+function destroyProviderCostsMonitor() {
+  activeProviderCosts?.destroy();
+  activeProviderCosts = null;
+}
 const devicesPage = document.querySelector("#admin-devices-page");
 function destroySpeakerMonitor() {
   activeSpeakers?.destroy();
   activeSpeakers = null;
 }
 let activeManagementApi = null;
+let activeMemberCountRefresh = null;
+let activeMemberAgentControls = [];
+function stopMemberCountRefresh() { activeMemberCountRefresh?.destroy(); activeMemberCountRefresh = null; activeMemberAgentControls = []; }
+const agentsPage = document.querySelector("#admin-agents-page");
+let directoryTimer = null;
+let directoryGeneration = 0;
+let directoryRead = 0;
+function stopAgentDirectory() {
+  directoryGeneration += 1;
+  if (directoryTimer !== null) window.clearInterval(directoryTimer);
+  directoryTimer = null;
+}
+async function refreshAgentDirectory() {
+  const generation = directoryGeneration;
+  const read = ++directoryRead;
+  try {
+    const result = await activeManagementApi.agents();
+    if (generation !== directoryGeneration || read !== directoryRead || agentsPage.hidden) return;
+    for (const controls of activeMemberAgentControls) controls.updateStatuses(result.agents);
+    const opened = new Set([...agentsPage.querySelectorAll('[data-platform-agent][aria-expanded="true"]')].map(node => node.dataset.platformAgent));
+    const focused = document.activeElement?.getAttribute("data-platform-agent");
+    const cards = element("div", { className: "platform-agent-grid" });
+    for (const agent of result.agents) {
+      const dot = agentDotState(agent);
+      const card = element("article", { className: `platform-agent-card${dot.state === "error" ? " agent-status-problem" : ""}`, attributes: { "data-platform-agent": agent.agentRef } });
+      const name = element("h3"); name.append(statusDot(document, dot.state, dot.label), element("span", { text: agent.displayName }));
+      card.append(name);
+
+      const details = element("div", { attributes: { "data-agent-diagnostic": agent.agentRef } });
+      details.append(element("p", { text: `${agent.activeTurnCount} 个进行中任务` }));
+      appendAgentDiagnostics(document, details, agent, dot);
+      details.append(element("p", { className: "eyebrow", text: agent.system ? "平台系统助理" : "可分配助理" }));
+      card.append(details);
+      bindCardDisclosure({ card, panel: details, id: `platform-agent-details-${agent.agentRef.replace(/[^a-z0-9_-]/giu, "-")}`, label: agent.displayName, expanded: opened.has(agent.agentRef) });
+      cards.append(card);
+    }
+    const refresh = element("button", { className: "secondary-button", text: "刷新运行状态", attributes: { type: "button" } });
+    refresh.addEventListener("click", () => refreshAgentDirectory());
+    const header = element("div", { className: "overview-section-heading" });
+    header.append(element("h2", { text: "平台 Agent" }), refresh);
+    agentsPage.replaceChildren(header, element("p", { className: "overview-section-note", text: "全局目录；成员授权在左侧“添加助理”中管理。同一助理可能共享记忆。" }), cards);
+    if (focused) agentsPage.querySelector(`[data-platform-agent="${focused}"]`)?.focus();
+  } catch {
+    if (generation !== directoryGeneration || read !== directoryRead || agentsPage.hidden) return;
+    for (const controls of activeMemberAgentControls) controls.updateStatuses(null);
+    const retry = element("button", { className: "secondary-button", text: "重新检查状态", attributes: { type: "button" } });
+    retry.addEventListener("click", () => refreshAgentDirectory());
+    agentsPage.replaceChildren(element("h2", { text: "Agent管理" }), element("p", { text: "暂时无法确认运行状态；上次状态不能作为当前结论。", attributes: { role: "alert" } }), retry);
+  }
+}
 
 function destroyAdminWorkspace() {
   activeWorkspace?.destroy();
@@ -52,6 +112,10 @@ export function showAdminState(name) {
   if (name !== "management") {
     destroyAdminWorkspace();
     destroySpeakerMonitor();
+    destroyProviderCostsMonitor();
+    destroyDshModelSettings();
+    stopAgentDirectory();
+    stopMemberCountRefresh();
     activeManagementApi = null;
   }
   applyAdminShellState(adminShell, name);
@@ -61,19 +125,37 @@ export function showAdminState(name) {
 }
 
 function showAdminPage(name) {
-  if (!["members", "workspace", "devices"].includes(name)) {
+  if (!["members", "agents", "workspace", "devices", "provider-costs", "dsh-models"].includes(name)) {
     throw new Error("ADMIN_PAGE_INVALID");
   }
-  devicesPage.hidden = name !== "devices";
-  if (name === "devices" && activeSpeakers === null && activeManagementApi) {
-    activeSpeakers = createSpeakerMonitor({
-      root: devicesPage,
-      api: activeManagementApi,
-      onAuthenticationError: () => showAdminState("recovery-required")
-    });
-    void activeSpeakers.ready;
-  } else if (name !== "devices") destroySpeakerMonitor();
-  membersPage.hidden = name !== "members";
+  // Older members/agents/devices callers all enter the same overview.
+  const overview = !["workspace", "provider-costs", "dsh-models"].includes(name);
+  name = overview ? "members" : name;
+  overviewPage.hidden = !overview;
+  stopAgentDirectory();
+  agentsPage.hidden = !overview;
+  devicesPage.hidden = !overview;
+  membersPage.hidden = !overview;
+  if (overview && activeManagementApi) {
+    void refreshAgentDirectory();
+    directoryTimer = window.setInterval(() => { if (!document.hidden) void refreshAgentDirectory(); }, 10000);
+    if (activeSpeakers === null) {
+      activeSpeakers = createSpeakerMonitor({ root: devicesPage, api: activeManagementApi, onAuthenticationError: () => showAdminState("recovery-required") });
+      void activeSpeakers.ready;
+    }
+  } else destroySpeakerMonitor();
+  providerCostsPage.hidden = name !== "provider-costs";
+  if (name === "provider-costs" && activeManagementApi) {
+    if (activeProviderCosts === null) {
+      activeProviderCosts = createProviderCostsMonitor({ root: providerCostsPage, api: activeManagementApi, onAuthenticationError: () => showAdminState("recovery-required") });
+      void activeProviderCosts.ready;
+    }
+  } else destroyProviderCostsMonitor();
+  dshModelsPage.hidden = name !== "dsh-models";
+  if (name === "dsh-models" && activeManagementApi) {
+    if (activeDshModels === null) activeDshModels = createDshModelSettings({root:dshModelsPage,api:activeManagementApi,onAuthenticationError:()=>showAdminState("recovery-required")});
+    void activeDshModels.ready;
+  } else destroyDshModelSettings();
   workspacePage.hidden = name !== "workspace";
   if (name === "workspace" && activeWorkspace === null && activeManagementApi) {
     activeWorkspace = createAdminWorkspace({
@@ -127,7 +209,19 @@ function messageNode() {
 }
 
 function errorText(error) {
+  if (
+    (error instanceof AdminApiError && error.code === "ADMIN_PAIRING_ORIGIN_INVALID") ||
+    (error instanceof Error && error.message === "ADMIN_PAIRING_ORIGIN_INVALID")
+  ) {
+    return "成员入口链接配置有误，请检查 HTTPS 入口地址后重试。";
+  }
   if (error instanceof AdminApiError) {
+    if (error.code === "PAIRING_TARGET_INACTIVE") {
+      return "请先为该成员分配可用的个人助理，再生成配对码。";
+    }
+    if (error.code === "PAIRING_INVALID") {
+      return "配对入口的 HTTPS 配置有误，请检查成员入口配置后重新生成配对码。";
+    }
     if (error.code === "PREVIEW_ADMIN_ENTRY_INVALID") {
       return "管理员入口已失效，请重新启动预览。";
     }
@@ -210,7 +304,8 @@ function memberCard(member, api, onPair) {
   identity.append(
     element("h3", { text: member.displayName }),
     element("p", {
-      text: `${roleLabel(member.familyRole)} · ${member.activePersonalDeviceCount ?? 0} 台个人设备`
+      text: `${roleLabel(member.familyRole)} · ${Number.isInteger(member.activePersonalDeviceCount) && member.activePersonalDeviceCount >= 0 ? member.activePersonalDeviceCount : "待确认"} 个已配对个人终端`,
+      attributes: { "data-member-device-count": member.personRef, "data-member-role-label": roleLabel(member.familyRole) }
     })
   );
   const pair = element("button", {
@@ -230,11 +325,12 @@ function memberCard(member, api, onPair) {
     }
   });
   card.append(summary, agentRoot);
-  renderMemberAgentControls({
+  activeMemberAgentControls.push(renderMemberAgentControls({
     root: agentRoot,
     personRef: member.personRef,
+    personDisplayName: member.displayName,
     api
-  });
+  }));
   return card;
 }
 
@@ -327,7 +423,9 @@ async function openPairing(api, member) {
       qr.innerHTML = pairingQrSvg(handoff, qrSvg);
       const memberLink = element("a", {
         className: "primary-button action-link",
-        text: "在本机进入成员端",
+        text: window.location.origin === "https://10.80.110.84:18444"
+          ? "打开工作台（输入上方配对码）"
+          : "在本机进入成员端",
         attributes: { href: handoff }
       });
       const revoke = element("button", {
@@ -448,16 +546,35 @@ async function openPairing(api, member) {
     };
     render();
   } catch (error) {
-    content.append(element("p", { className: "form-message", text: errorText(error) }));
+    if (activePairingDialog !== dialog) return;
+    const retry = element("button", {
+      className: "secondary-button",
+      text: "重试生成配对码",
+      attributes: { type: "button" }
+    });
+    retry.addEventListener("click", () => openPairing(api, member));
+    content.replaceChildren(
+      close,
+      element("p", { className: "eyebrow", text: "成员配对" }),
+      element("h2", { text: member.displayName }),
+      element("p", {
+        className: "form-message",
+        text: errorText(error),
+        attributes: { role: "alert", "aria-live": "polite" }
+      }),
+      retry
+    );
   }
 }
 
 async function renderManagement(credential, persistenceWarning = "") {
+  stopMemberCountRefresh();
   const api = credential?.cookieSession === true
     ? createAdminApi({ cookieSession: true })
     : createAdminApi({ credential });
   destroyAdminWorkspace();
   destroySpeakerMonitor();
+  destroyProviderCostsMonitor();
   activeManagementApi = api;
   const [context, memberResult] = await Promise.all([
     api.context(),
@@ -484,6 +601,11 @@ async function renderManagement(credential, persistenceWarning = "") {
   }
 
   if (credential?.cookieSession === true) {
+    const account=await api.account();
+    if(!account.configured) {
+      const setupButton=element("button",{text:"设置管理员账号",className:"primary-button",attributes:{type:"button"}});
+      setupButton.addEventListener("click",()=>showPasswordLogin("setup"));summaryRoot.append(setupButton);
+    }
     const logoutButton = element("button", {
       className: "primary-button",
       text: "退出管理员",
@@ -494,7 +616,7 @@ async function renderManagement(credential, persistenceWarning = "") {
       logoutButton.disabled = true;
       try {
         await api.logout();
-        showProductionActivation("已退出管理员。");
+        showPasswordLogin();
       } catch (error) {
         logoutFeedback.textContent = errorText(error);
         logoutButton.disabled = false;
@@ -557,6 +679,14 @@ async function renderManagement(credential, persistenceWarning = "") {
     element("h3", { className: "section-title", text: "添加成员" }),
     form
   );
+  const countFeedback = element("p", { className: "form-message", attributes: { role: "status", "aria-live": "polite" } });
+  countFeedback.hidden = true;
+  membersRoot.append(countFeedback);
+  activeMemberCountRefresh = createMemberCountRefresh({
+    root: membersRoot, api, shouldRefresh: () => !document.hidden,
+    onError: message => { countFeedback.textContent = message; countFeedback.hidden = message === ""; },
+    onAuthenticationError: () => showAdminState("recovery-required")
+  });
   showAdminPage("members");
   showAdminState("management");
 }
@@ -568,27 +698,19 @@ async function openPreviewCredential() {
   return api.openPreviewAccess();
 }
 
-function showProductionActivation(message = "请输入本机 operator 刚生成的一次性激活码。") {
+function showPasswordLogin(mode="login") {
   showAdminState("recovery-required");
-  if (activationForm) activationForm.hidden = false;
-  if (activationFeedback) activationFeedback.textContent = message;
-  activationCodeInput?.focus();
+  const root=document.querySelector('[data-state="recovery-required"]');
+  showAdminAccountForm({root,api:createAdminApi({cookieSession:true}),mode,onSuccess:()=>renderManagement({cookieSession:true})});
 }
-
-activationForm?.addEventListener("submit", async event => {
-  event.preventDefault();
-  const submit = activationForm.querySelector("button[type=submit]");
-  if (submit) submit.disabled = true;
-  if (activationFeedback) activationFeedback.textContent = "正在激活管理员设备…";
-  try {
-    await createAdminApi({ cookieSession: true }).activate(activationCodeInput?.value ?? "");
-    if (activationCodeInput) activationCodeInput.value = "";
-    await renderManagement({ cookieSession: true });
-  } catch (error) {
-    if (activationFeedback) activationFeedback.textContent = errorText(error);
-    if (submit) submit.disabled = false;
-  }
-});
+function showLoginFailure(error) {
+  const state=adminLoginState(error);
+  if(state==="login") {showPasswordLogin();return;}
+  showAdminState("recovery-required");
+  const root=document.querySelector('[data-state="recovery-required"]');root.replaceChildren();
+  root.append(element("p",{text:state==="forbidden"?"当前身份没有管理员权限。":"管理服务暂时无法连接，请重试。"}));
+  const retry=element("button",{text:"重试",attributes:{type:"button"}});retry.addEventListener("click",()=>start());root.append(retry);
+}
 
 async function start() {
   showAdminState("initializing");
@@ -604,15 +726,11 @@ async function start() {
 
     const webMode = await createAdminApi().adminWebMode();
     if (webMode.mode === "production") {
-      if (rawFragment !== "") {
-        showProductionActivation();
-        return;
-      }
       try {
         await renderManagement({ cookieSession: true });
         return;
       } catch (error) {
-        showProductionActivation(errorText(error));
+        showLoginFailure(error);
         return;
       }
     }
@@ -635,11 +753,11 @@ async function start() {
     }
     credential = await openPreviewCredential();
     await renderManagement(credential);
-  } catch {
-    showAdminState("recovery-required");
+  } catch (error) {
+    showLoginFailure(error);
   }
 }
 
-window.addEventListener("pagehide", () => { destroyAdminWorkspace(); destroySpeakerMonitor(); });
+window.addEventListener("pagehide", () => { destroyAdminWorkspace(); destroySpeakerMonitor(); destroyProviderCostsMonitor(); stopAgentDirectory(); stopMemberCountRefresh(); });
 
 start();

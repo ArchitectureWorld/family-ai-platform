@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -62,7 +63,7 @@ describe("Gateway known Event Sync producers", () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  it("maps all seven current Gateway event types into one public REST and SSE contract", async () => {
+  it("maps all eight current Gateway event types into one public REST and SSE contract", async () => {
     const chat = domain.ensureHomeChat({
       personRef,
       timezone: "UTC",
@@ -107,7 +108,7 @@ describe("Gateway known Event Sync producers", () => {
     const converted = domain.createWorkFromChat({
       personRef,
       title: "公开同步协议",
-      goal: "验证七种正式事件",
+      goal: "验证八种正式事件",
       source: {
         homeChatStreamRef: chat.chat.homeChatStreamRef,
         dailyEpisodeRef: chat.currentEpisode?.dailyEpisodeRef ?? null,
@@ -130,7 +131,26 @@ describe("Gateway known Event Sync producers", () => {
       }
     });
 
+    const personalChat = domain.createPersonalChat({personRef, agentRef:chat.chat.agentRef,
+      commandKey:randomUUID(), title:"独立个人对话"});
+    const nativeMessage = await messages.sendPersonMessage({...input,threadRef:personalChat.threadRef,
+      clientMessageId:"sync-known-native-message-0001"});
+    const nativeConversion = domain.createWorkFromPersonalChat({personRef,agentRef:personalChat.agentRef,
+      chatRef:personalChat.chatRef,title:"原生同步协议",goal:"原生来源不可伪装成Home",
+      sourceMessageRefs:[nativeMessage.message.messageRef],decisions:[],openQuestions:[]});
+
     const internalEvents = events.listPersonEvents({ personRef, limit: 100 }).events;
+    expect(KNOWN_SYNC_EVENT_TYPES).toHaveLength(8);
+    const nativeEvent=internalEvents.find(event=>event.eventType==="chat.personal.work.created");
+    expect(nativeEvent).toMatchObject({personRef,aggregateType:"chat_work_conversion",
+      aggregateRef:nativeConversion.conversion.conversionRef,threadRef:nativeConversion.conversation.threadRef,
+      payload:{conversionRef:nativeConversion.conversion.conversionRef,chatRef:personalChat.chatRef,
+        workConversationRef:nativeConversion.conversation.workConversationRef,
+        sourceMessageRefs:[nativeMessage.message.messageRef]}});
+    expect(nativeEvent?.payload).not.toHaveProperty("homeChatStreamRef");
+    expect(nativeEvent?.payload).not.toHaveProperty("dailyEpisodeRef");
+    expect(db.prepare("SELECT status FROM outbox_events WHERE event_ref=?").get(nativeEvent!.eventRef))
+      .toEqual({status:"pending"});
     expect(new Set(internalEvents.map((event) => event.eventType)))
       .toEqual(new Set(KNOWN_SYNC_EVENT_TYPES));
 

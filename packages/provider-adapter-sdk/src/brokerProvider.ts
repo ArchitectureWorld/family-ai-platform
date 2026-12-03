@@ -12,8 +12,33 @@ import {
   type PublicError
 } from "@family-ai/contracts";
 import type { ProviderAdapter } from "./index.js";
+import {invocationTraceId} from "./invocationBudget.js";
 import { providerPromptFrom } from "./providerPrompt.js";
 
+export interface BrokerSessionControlRequest {
+  protocolVersion: 1; actorContextRef: string; product: "canvas" | "me" | "family"; agentRef: string; localSessionRef: string;
+  externalSessionRef?: string; checkpointRef?: string; historySha256?: string;
+}
+export interface BrokerSessionControlResult {
+  protocolVersion: 1; format: "direct-text-v1" | "hermes-state-v1"; externalSessionRef: string; historySha256: string; messageCount: number;
+  lastInvocationRef?: string; lastTurnPromptSha256?: string; lastTurnResponseSha256?: string;
+  supported?: true; checkpointRef?: string; state?: "hibernated" | "restored";
+}
+export class BrokerSessionControlError extends Error {
+  constructor(readonly code: string) { super(code); }
+}
+
+export interface BrokerRecoveryRequest {
+ protocolVersion:1; actorContextRef:string; product:"canvas"|"me"|"family"; agentRef:string; localSessionRef:string; invocationRef:string; correlationRef:string; requestSha256:string; timeoutMs:number; externalSessionRef?:string;
+}
+
+export interface DshInvocationProof {token:string;invocationRef:string;requestSha256:string;expiresAt:string;}
+export function encodeDshInvocationProof(value:unknown, invocationRef:string, requestSha256:string) {
+    const v = value as Partial<DshInvocationProof> | null;
+    if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).sort().join(',') !== 'expiresAt,invocationRef,requestSha256,token' || typeof v.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(v.token) || Buffer.from(v.token, 'base64url').toString('base64url') !== v.token || v.invocationRef !== invocationRef || v.requestSha256 !== requestSha256 || typeof v.expiresAt !== 'string' || !Number.isFinite(Date.parse(v.expiresAt)) || Date.parse(v.expiresAt) <= Date.now())
+        throw new BrokerFederationError('BROKER_FEDERATION_REQUEST_INVALID');
+    return Buffer.from(JSON.stringify({ token: v.token, invocationRef: v.invocationRef, requestSha256: v.requestSha256, expiresAt: v.expiresAt })).toString('base64url');
+}
 const DEFAULT_MAX_REQUEST_BYTES = 128 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES = 128 * 1024;
 const DEFAULT_MAX_DEADLINE_MS = 300_000;
@@ -58,7 +83,16 @@ const SESSION_PREFIXES = new Map<string, string>([
   ["agent:hermes-nsy", "external-session:hermes-nsy-"]
 ]);
 
+export interface BrokerInvocationLogEntry {
+ readonly event:'broker_dispatch'|'broker_response'|'broker_transport_failed';
+ readonly traceId:string;
+ readonly elapsedMs:number;
+ readonly budgetMs:number;
+ readonly status?:AgentInvocationResultV1['status'];
+ readonly code?:BrokerFailureCode;
+}
 export interface BrokerProviderOptions {
+  runtime?: "hermes-local" | "dsh-local";
   socketPath: string;
   targetAgentRef: string;
   providerProfileRef: string;
@@ -67,11 +101,14 @@ export interface BrokerProviderOptions {
   maxResponseBytes?: number;
   maxDeadlineMs?: number;
   healthDeadlineMs?: number;
+  logger?: (entry:BrokerInvocationLogEntry)=>void;
 }
 
 type TransportFailure = "timeout" | "invalid" | "unavailable";
 
 export type BrokerFederationErrorCode =
+  | "BROKER_FEDERATION_EXECUTION_UNKNOWN"
+  | "BROKER_FEDERATION_UNSUPPORTED"
   | "BROKER_FEDERATION_REQUEST_INVALID"
   | "BROKER_FEDERATION_TIMEOUT"
   | "BROKER_FEDERATION_RESPONSE_INVALID"
@@ -327,6 +364,7 @@ function requestJson(options: {
   method: "GET" | "POST";
   path: string;
   body?: string;
+  headers?: Record<string,string>;
   deadlineMs: number;
   maxRequestBytes: number;
   maxResponseBytes: number;
@@ -358,6 +396,7 @@ function requestJson(options: {
         agent: false,
         headers: {
           accept: "application/json",
+          ...options.headers,
           connection: "close",
           ...(options.body === undefined
             ? {}
@@ -425,7 +464,9 @@ export class BrokerProviderAdapter implements ProviderAdapter {
   private readonly externalSessionPrefix: string;
 
   constructor(options: BrokerProviderOptions) {
-    const externalSessionPrefix = SESSION_PREFIXES.get(options.targetAgentRef);
+    const externalSessionPrefix = options.runtime === 'dsh-local'
+      ? (/^agent:dsh-[a-z0-9][a-z0-9._:-]{0,110}$/.test(options.targetAgentRef) ? 'external-session:dsh-' : undefined)
+      : SESSION_PREFIXES.get(options.targetAgentRef);
     if (!externalSessionPrefix) throw new Error("BROKER_AGENT_NOT_CONFIGURED");
     this.options = options;
     this.clock = options.clock ?? (() => new Date());
@@ -441,11 +482,16 @@ export class BrokerProviderAdapter implements ProviderAdapter {
       options.maxDeadlineMs,
       DEFAULT_MAX_DEADLINE_MS
     );
+    if (this.maxDeadlineMs < 1000) throw new Error("INVALID_BROKER_INVOCATION_DEADLINE");
     this.healthDeadlineMs = positiveBound(
       options.healthDeadlineMs,
       DEFAULT_HEALTH_DEADLINE_MS
     );
     this.externalSessionPrefix = externalSessionPrefix;
+  }
+
+  private logInvocation(event:BrokerInvocationLogEntry['event'],request:{invocationRef:string;correlationRef:string;timeoutMs:number},started:number,status?:AgentInvocationResultV1['status'],code?:BrokerFailureCode){
+    try{this.options.logger?.({event,traceId:invocationTraceId(request.invocationRef,request.correlationRef),elapsedMs:Math.max(0,Date.now()-started),budgetMs:Math.min(request.timeoutMs,this.maxDeadlineMs),...(status===undefined?{}:{status}),...(code===undefined?{}:{code})});}catch{/* Diagnostics must never change invocation behavior. */}
   }
 
   async health(): Promise<AdapterHealth> {
@@ -492,7 +538,8 @@ export class BrokerProviderAdapter implements ProviderAdapter {
           online = descriptorsValid && aggregateConsistent &&
             configured.length === 1 &&
             configured[0]?.success === true &&
-            configured[0].data.status === "available";
+            configured[0].data.status === "available" &&
+            configured[0].data.runtime === (this.options.runtime ?? "hermes-local");
         }
       }
     } catch {
@@ -507,9 +554,66 @@ export class BrokerProviderAdapter implements ProviderAdapter {
     };
   }
 
+  async controlSession(operation: "describe" | "checkpoint" | "restore", request: BrokerSessionControlRequest): Promise<BrokerSessionControlResult> {
+    if(this.options.runtime==='dsh-local') throw new BrokerSessionControlError('CHECKPOINT_UNSUPPORTED');
+    if(request.agentRef!==this.options.targetAgentRef) throw new BrokerSessionControlError("CHECKPOINT_SCOPE_MISMATCH");
+    const response = await requestJson({socketPath:this.options.socketPath,method:"POST",path:`/v1/sessions/${operation}`,body:JSON.stringify(request),deadlineMs:35000,maxRequestBytes:this.maxRequestBytes,maxResponseBytes:this.maxResponseBytes});
+    if(!jsonMediaType(response.headers["content-type"]))throw new BrokerSessionControlError("CHECKPOINT_RESPONSE_INVALID");
+    const value=parseStrictJson(response.body) as Record<string,unknown>;
+    if(response.statusCode!==200) {
+      const code=(value.error as {code?:unknown})?.code;
+      throw new BrokerSessionControlError(typeof code==="string" && /^CHECKPOINT_[A-Z_]+$/.test(code)?code:"CHECKPOINT_UNAVAILABLE");
+    }
+    const nativeAuditFields=value.format==="hermes-state-v1"?["lastInvocationRef","lastTurnPromptSha256","lastTurnResponseSha256"]:[];
+    const expectedFields=operation==="describe"?["protocolVersion","format","externalSessionRef","historySha256","messageCount","supported",...nativeAuditFields]:["protocolVersion","format","externalSessionRef","historySha256","messageCount","checkpointRef","state",...nativeAuditFields];
+    if(value.format==="hermes-state-v1" && (typeof value.lastInvocationRef!=="string" || !/^invocation:[a-z0-9][a-z0-9._:-]{1,126}$/.test(value.lastInvocationRef) || ![value.lastTurnPromptSha256,value.lastTurnResponseSha256].every(hash=>typeof hash==="string" && /^[a-f0-9]{64}$/.test(hash))))throw new BrokerSessionControlError("CHECKPOINT_RESPONSE_INVALID");
+    if(!exactObjectKeys(value,expectedFields) || value.protocolVersion!==1 || !["direct-text-v1","hermes-state-v1"].includes(String(value.format)) || typeof value.externalSessionRef!=="string" || !validExternalSessionRef(value.externalSessionRef,this.externalSessionPrefix) || typeof value.historySha256!=="string" || !/^[a-f0-9]{64}$/.test(value.historySha256) || !Number.isInteger(value.messageCount) || Number(value.messageCount)<2 || Number(value.messageCount)>(value.format==="hermes-state-v1"?1000:200) || (request.historySha256!==undefined && value.historySha256!==request.historySha256)) throw new BrokerSessionControlError("CHECKPOINT_RESPONSE_INVALID");
+    if(operation==="describe" ? value.supported!==true : value.state!==(operation==="checkpoint"?"hibernated":"restored") || typeof value.checkpointRef!=="string" || !/^checkpoint:[a-f0-9-]{36}$/.test(value.checkpointRef)) throw new BrokerSessionControlError("CHECKPOINT_RESPONSE_INVALID");
+    if((operation!=="restore" && value.externalSessionRef!==request.externalSessionRef) || (operation==="restore" && value.checkpointRef!==request.checkpointRef))throw new BrokerSessionControlError("CHECKPOINT_RESPONSE_INVALID");
+    return value as unknown as BrokerSessionControlResult;
+  }
+
+  async recoverFederated(request:BrokerRecoveryRequest):Promise<AgentInvocationResultV1|null> {
+    return this.readFederatedTerminal(request,"/v1/invocations/recover");
+  }
+
+  /** Explicit DSH control route. A local HTTP abort never enters this method. */
+  async cancelDshFederated(request:BrokerRecoveryRequest):Promise<AgentInvocationResultV1> {
+    if(this.options.runtime!=="dsh-local")throw new BrokerFederationError("BROKER_FEDERATION_UNSUPPORTED");
+    const result=await this.readFederatedTerminal(request,"/v1/invocations/cancel");
+    if(!result)throw new BrokerFederationError("BROKER_FEDERATION_EXECUTION_UNKNOWN");
+    return result;
+  }
+
+  private async readFederatedTerminal(request:BrokerRecoveryRequest,path:"/v1/invocations/recover"|"/v1/invocations/cancel"):Promise<AgentInvocationResultV1|null> {
+    const allowed=["protocolVersion","actorContextRef","product","agentRef","localSessionRef","invocationRef","correlationRef","requestSha256","timeoutMs",...(request.externalSessionRef===undefined?[]:["externalSessionRef"])];
+    const parsed=agentInvocationRequestV1Schema.safeParse({protocolVersion:request.protocolVersion,actorContextRef:request.actorContextRef,product:request.product,agentRef:request.agentRef,localSessionRef:request.localSessionRef,invocationRef:request.invocationRef,correlationRef:request.correlationRef,timeoutMs:request.timeoutMs,prompt:"recovery",...(request.externalSessionRef===undefined?{}:{externalSessionRef:request.externalSessionRef})});
+    if(!exactObjectKeys(request,allowed)||!parsed.success||request.agentRef!==this.options.targetAgentRef||!/^[a-f0-9]{64}$/.test(request.requestSha256)||(request.externalSessionRef!==undefined&&!validExternalSessionRef(request.externalSessionRef,this.externalSessionPrefix)))throw new BrokerFederationError("BROKER_FEDERATION_REQUEST_INVALID");
+    let response:BrokerHttpResponse;
+    try{response=await requestJson({socketPath:this.options.socketPath,method:"POST",path,body:JSON.stringify({...request,timeoutMs:Math.min(request.timeoutMs,this.maxDeadlineMs)}),deadlineMs:path==="/v1/invocations/cancel"?Math.min(request.timeoutMs,this.maxDeadlineMs,30000):this.healthDeadlineMs,maxRequestBytes:this.maxRequestBytes,maxResponseBytes:this.maxResponseBytes});}catch{throw new BrokerFederationError("BROKER_FEDERATION_UNAVAILABLE");}
+    if(path==="/v1/invocations/cancel"&&response.statusCode!==200)throw new BrokerFederationError(response.statusCode===409?"BROKER_FEDERATION_UNSUPPORTED":"BROKER_FEDERATION_EXECUTION_UNKNOWN");
+    if(response.statusCode===204||response.statusCode===404)return null;
+    if(response.statusCode!==200||!jsonMediaType(response.headers["content-type"]))throw new BrokerFederationError("BROKER_FEDERATION_RESPONSE_INVALID");
+    let result;try{result=agentInvocationResultV1Schema.safeParse(parseStrictJson(response.body));}catch{throw new BrokerFederationError("BROKER_FEDERATION_RESPONSE_INVALID");}
+    if(!result.success||result.data.invocationRef!==request.invocationRef||result.data.correlationRef!==request.correlationRef||!validExternalSessionRef(result.data.externalSessionRef,this.externalSessionPrefix)||(request.externalSessionRef!==undefined&&result.data.externalSessionRef!==request.externalSessionRef))throw new BrokerFederationError("BROKER_FEDERATION_RESPONSE_INVALID");
+    return result.data;
+  }
+
+  async cancelFederated(request: AgentInvocationRequestV1): Promise<AgentInvocationResultV1> {
+    if(this.options.runtime==='dsh-local') throw new BrokerFederationError('BROKER_FEDERATION_UNSUPPORTED');
+    return this.invokeFederated(request, "/v1/invocations/cancel");
+  }
+
   async invokeFederated(
-    request: AgentInvocationRequestV1
+    request: AgentInvocationRequestV1,
+    controlPath = "/v1/invocations",
+    options?: {requestSha256:string;dshInvocationProof?:DshInvocationProof}
   ): Promise<AgentInvocationResultV1> {
+    if(this.options.runtime==='dsh-local') {
+      if(controlPath!=='/v1/invocations') throw new BrokerFederationError('BROKER_FEDERATION_UNSUPPORTED');
+      if(!options || request.resultPersistence!=='durable-v1') throw new BrokerFederationError('BROKER_FEDERATION_REQUEST_INVALID');
+    }
+    if(options && (request.resultPersistence!=="durable-v1" || !/^[a-f0-9]{64}$/.test(options.requestSha256)))throw new BrokerFederationError("BROKER_FEDERATION_REQUEST_INVALID");
     const parsedRequest = agentInvocationRequestV1Schema.safeParse(request);
     if (
       !parsedRequest.success ||
@@ -523,13 +627,17 @@ export class BrokerProviderAdapter implements ProviderAdapter {
       throw new BrokerFederationError("BROKER_FEDERATION_REQUEST_INVALID");
     }
 
+    if(options?.dshInvocationProof&&this.options.runtime!=='dsh-local')throw new BrokerFederationError('BROKER_FEDERATION_REQUEST_INVALID');
+    const proofHeader=options?.dshInvocationProof?encodeDshInvocationProof(options.dshInvocationProof,parsedRequest.data.invocationRef,options.requestSha256):undefined;
+    const started=Date.now();this.logInvocation('broker_dispatch',request,started);
     let response: BrokerHttpResponse;
     try {
       response = await requestJson({
         socketPath: this.options.socketPath,
         method: "POST",
-        path: "/v1/invocations",
-        body: JSON.stringify(parsedRequest.data),
+        path: controlPath,
+        ...(options===undefined?{}:{headers:{"X-Broker-Durable-Request-Sha256":options.requestSha256,...(proofHeader?{"X-Broker-Dsh-Invocation-Proof":proofHeader}:{})}}),
+        body: JSON.stringify({...parsedRequest.data,timeoutMs:Math.min(parsedRequest.data.timeoutMs,this.maxDeadlineMs)}),
         deadlineMs: Math.min(parsedRequest.data.timeoutMs, this.maxDeadlineMs),
         maxRequestBytes: this.maxRequestBytes,
         maxResponseBytes: this.maxResponseBytes
@@ -538,6 +646,8 @@ export class BrokerProviderAdapter implements ProviderAdapter {
       const kind = error instanceof BrokerTransportError
         ? error.kind
         : "unavailable";
+      this.logInvocation('broker_transport_failed',request,started,undefined,kind==='timeout'?'PROVIDER_TIMEOUT':kind==='invalid'?'PROVIDER_RESPONSE_INVALID':'PROVIDER_UNAVAILABLE');
+      if(this.options.runtime==='dsh-local') throw new BrokerFederationError('BROKER_FEDERATION_EXECUTION_UNKNOWN');
       throw new BrokerFederationError(
         kind === "timeout"
           ? "BROKER_FEDERATION_TIMEOUT"
@@ -547,6 +657,7 @@ export class BrokerProviderAdapter implements ProviderAdapter {
       );
     }
     if (response.statusCode !== 200) {
+      if(this.options.runtime==='dsh-local') throw new BrokerFederationError('BROKER_FEDERATION_EXECUTION_UNKNOWN');
       throw new BrokerFederationError("BROKER_FEDERATION_UNAVAILABLE");
     }
     if (!jsonMediaType(response.headers["content-type"])) {
@@ -578,12 +689,14 @@ export class BrokerProviderAdapter implements ProviderAdapter {
     ) {
       throw new BrokerFederationError("BROKER_FEDERATION_RESPONSE_INVALID");
     }
+    this.logInvocation('broker_response',request,started,result.status);
     return result;
   }
 
   async invoke(
     request: ProviderInvocationRequest
   ): Promise<ProviderInvocationResult> {
+    if(this.options.runtime==='dsh-local') throw new BrokerFederationError('BROKER_FEDERATION_UNSUPPORTED');
     if (
       request.targetAgentRef !== this.options.targetAgentRef ||
       request.providerProfileRef !== this.options.providerProfileRef ||
@@ -606,7 +719,7 @@ export class BrokerProviderAdapter implements ProviderAdapter {
       invocationRef: request.invocationRef,
       correlationRef: request.correlationRef,
       product: "family",
-      actorContextRef: `actor-context:${actorSuffix}`,
+      actorContextRef: `actor-context:${sessionSuffix}`,
       agentRef: request.targetAgentRef,
       localSessionRef: `local-session:${sessionSuffix}`,
       ...(request.externalSessionRef === undefined
@@ -620,13 +733,14 @@ export class BrokerProviderAdapter implements ProviderAdapter {
       return failure(request, this.clock, "PROVIDER_RESPONSE_INVALID");
     }
 
+    const started=Date.now();this.logInvocation('broker_dispatch',request,started);
     let response: BrokerHttpResponse;
     try {
       response = await requestJson({
         socketPath: this.options.socketPath,
         method: "POST",
         path: "/v1/invocations",
-        body: JSON.stringify(parsedRequest.data),
+        body: JSON.stringify({...parsedRequest.data,timeoutMs:Math.min(parsedRequest.data.timeoutMs,this.maxDeadlineMs)}),
         deadlineMs: Math.min(request.timeoutMs, this.maxDeadlineMs),
         maxRequestBytes: this.maxRequestBytes,
         maxResponseBytes: this.maxResponseBytes
@@ -635,6 +749,7 @@ export class BrokerProviderAdapter implements ProviderAdapter {
       const kind = error instanceof BrokerTransportError
         ? error.kind
         : "unavailable";
+      this.logInvocation('broker_transport_failed',request,started,undefined,kind==='timeout'?'PROVIDER_TIMEOUT':kind==='invalid'?'PROVIDER_RESPONSE_INVALID':'PROVIDER_UNAVAILABLE');
       return failure(
         request,
         this.clock,
@@ -677,6 +792,7 @@ export class BrokerProviderAdapter implements ProviderAdapter {
       return failure(request, this.clock, "PROVIDER_RESPONSE_INVALID");
     }
 
+    this.logInvocation('broker_response',request,started,brokerResult.status);
     if (brokerResult.status !== "succeeded") {
       const code: BrokerFailureCode =
         brokerResult.status === "timed_out"

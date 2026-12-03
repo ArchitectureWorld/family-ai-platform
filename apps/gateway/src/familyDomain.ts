@@ -7,6 +7,7 @@ import {
 import type { GatewayDatabase } from "./database.js";
 import { sha256 } from "./database.js";
 import { GatewayDomainError } from "./service.js";
+import { AdminPasswordAccountError, replaceAdminPassword, withVerifiedAdminPassword, type AdminPasswordResetOwner } from "./adminPasswordResetAccount.js";
 
 export type FamilyRole = "owner" | "adult" | "child" | "elder";
 export type EntryAudience = "family_admin" | "personal";
@@ -138,6 +139,75 @@ export class FamilyDomainRepository {
     private readonly db: GatewayDatabase,
     private readonly agentManagement?: FamilyAgentManagementConfiguration
   ) {}
+
+  adminPasswordAccount(personRef: string): { login_id: string; password_hash: string } | undefined {
+    return this.db.prepare("SELECT login_id,password_hash FROM admin_password_accounts WHERE person_ref=?").get(personRef) as { login_id: string; password_hash: string } | undefined;
+  }
+
+  createAdminPasswordAccount(personRef: string, loginId: string, passwordHash: string): void {
+    this.db.transaction(() => {
+      if (this.adminPasswordAccount(personRef)) throw new GatewayDomainError("ADMIN_ACCOUNT_EXISTS",409,"permission",false,"管理员账号已设置。");
+      this.db.prepare("INSERT INTO admin_password_accounts(person_ref,login_id,password_hash,created_at) VALUES(?,?,?,?)")
+        .run(personRef,loginId,passwordHash,new Date().toISOString());
+    }).immediate();
+  }
+
+  completeAdminPasswordRecovery(owner: {personRef:string;familyRef:string;deviceRef:string;entryBindingRef:string;entrySessionRef:string}, loginId:string, passwordHash:string, now:Date): {entrySessionRef:string;token:string} {
+    return this.db.transaction(() => {
+      const root=this.db.prepare(`SELECT eb.person_ref,eb.family_ref,eb.device_ref,eb.entry_binding_ref FROM entry_sessions es JOIN entry_bindings eb ON eb.entry_binding_ref=es.entry_binding_ref WHERE es.entry_session_ref=?`).get(owner.entrySessionRef) as {person_ref:string;family_ref:string;device_ref:string;entry_binding_ref:string}|undefined;
+      if(!root||root.person_ref!==owner.personRef||root.family_ref!==owner.familyRef||root.device_ref!==owner.deviceRef||root.entry_binding_ref!==owner.entryBindingRef)throw new GatewayDomainError("ENTRY_SESSION_INVALID",401,"permission",false,"入口会话无效。");
+      this.createAdminPasswordAccount(owner.personRef,loginId,passwordHash);
+      return this.issueAdminBrowserSession(owner.entrySessionRef,now,new Date(now.getTime()+30*24*60*60*1000).toISOString());
+    }).immediate();
+  }
+
+  replaceAdminPassword(owner: AdminPasswordResetOwner, expectedHash: string, passwordHash: string, now: Date): void {
+    try {
+      replaceAdminPassword(this.db, owner, expectedHash, passwordHash, now);
+    } catch (error) {
+      if (error instanceof AdminPasswordAccountError) {
+        if (error.code === "ENTRY_SESSION_INVALID") {
+          throw new GatewayDomainError(error.code, 401, "permission", false, "入口会话无效。");
+        }
+        if (error.code === "ADMIN_PASSWORD_CHANGED") {
+          throw new GatewayDomainError(error.code, 409, "conflict", false, "管理员密码已变更，请重新发起恢复。");
+        }
+      }
+      throw error;
+    }
+  }
+
+  issueAdminBrowserSessionForVerifiedPassword(
+    entrySessionRef: string,
+    personRef: string,
+    loginId: string,
+    passwordHash: string,
+    now: Date,
+    expiresAt: string
+  ): { entrySessionRef: string; token: string } {
+    try {
+      return withVerifiedAdminPassword(
+        this.db, entrySessionRef, personRef, loginId, passwordHash,
+        () => this.issueAdminBrowserSession(entrySessionRef, now, expiresAt)
+      );
+    } catch (error) {
+      if (error instanceof AdminPasswordAccountError && error.code === "ADMIN_LOGIN_INVALID") {
+        throw new GatewayDomainError(error.code, 401, "permission", false, "账号或密码不正确。");
+      }
+      throw error;
+    }
+  }
+
+  checkAdminLoginThrottle(now: number): void {
+    const row = this.db.prepare("SELECT failed_attempts,window_started_at FROM admin_login_throttle WHERE singleton=1").get() as {failed_attempts:number;window_started_at:number} | undefined;
+    if (!row || now-row.window_started_at >= 15*60*1000) {
+      this.db.prepare("INSERT INTO admin_login_throttle VALUES(1,0,?) ON CONFLICT(singleton) DO UPDATE SET failed_attempts=0,window_started_at=excluded.window_started_at").run(now);
+    } else if(row.failed_attempts >= 5) throw new GatewayDomainError("ADMIN_LOGIN_THROTTLED",429,"permission",true,"尝试过多，请稍后再试。");
+  }
+
+  recordAdminLogin(success: boolean): void {
+    this.db.prepare(success ? "UPDATE admin_login_throttle SET failed_attempts=0 WHERE singleton=1" : "UPDATE admin_login_throttle SET failed_attempts=failed_attempts+1 WHERE singleton=1").run();
+  }
 
   isInitialized(): boolean {
     const row = this.db.prepare("SELECT COUNT(*) AS count FROM families").get() as {
@@ -318,7 +388,8 @@ export class FamilyDomainRepository {
 
   issueAdminBrowserSession(
     operatorSessionRef: string,
-    issuedAt: Date
+    issuedAt: Date,
+    expiresAt: string = ADMIN_ENTRY_EXPIRES_AT
   ): { entrySessionRef: string; token: string } {
     return this.db.transaction(() => {
       const issuedAtIso = issuedAt.toISOString();
@@ -357,7 +428,7 @@ export class FamilyDomainRepository {
          VALUES(?, ?, ?, 'active', ?, ?, NULL)`
       ).run(
         entrySessionRef, root.entry_binding_ref, sha256(token),
-        issuedAtIso, ADMIN_ENTRY_EXPIRES_AT
+        issuedAtIso, expiresAt
       );
       return { entrySessionRef, token };
     }).immediate();

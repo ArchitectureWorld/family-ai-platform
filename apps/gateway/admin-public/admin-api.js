@@ -1,3 +1,5 @@
+import { normalizeDshModelConfig } from "./admin-dsh-models.js";
+import { normalizeProviderCostsResponse } from "./admin-provider-costs.js";
 import { normalizeSpeakerResponse } from "./admin-speakers.js";
 import { adminHeaders, validateAdminCredential } from "./admin-entry.js";
 
@@ -33,17 +35,17 @@ const AGENT_PUBLIC_PROBLEMS = new Set([
 const APPROVED_ADMIN_AGENTS = Object.freeze([
   Object.freeze({
     agentRef: "agent:hermes-jarvis",
-    displayName: "朱宁",
+    displayName: "家庭管家",
     system: true
   }),
   Object.freeze({
     agentRef: "agent:hermes-zzh",
-    displayName: "于途",
+    displayName: "助理甲",
     system: false
   }),
   Object.freeze({
     agentRef: "agent:hermes-nsy",
-    displayName: "乔晶晶",
+    displayName: "助理乙",
     system: false
   })
 ]);
@@ -324,6 +326,39 @@ function safeAgentStatus(value, code) {
   };
 }
 
+function safeAgentDiagnostics(value, code) {
+  const fields = {};
+  if (Object.hasOwn(value, "healthStatus")) {
+    if (!["online", "offline", "degraded", "unknown"].includes(value.healthStatus)) throw new AdminApiError(code, 502);
+    fields.healthStatus = value.healthStatus;
+  }
+  if (Object.hasOwn(value, "healthCheckedAt")) {
+    if (value.healthCheckedAt !== null && !validTimestamp(value.healthCheckedAt)) throw new AdminApiError(code, 502);
+    fields.healthCheckedAt = value.healthCheckedAt;
+  }
+  if (Object.hasOwn(value, "recentInvocation")) {
+    const recent = value.recentInvocation;
+    const messages = new Map([["PROVIDER_TIMEOUT", "调用超时。"], ["PROVIDER_UNAVAILABLE", "调用暂不可用。"], ["PROVIDER_RESPONSE_INVALID", "调用结果无效。"], ["PROVIDER_CANCELLED", "调用已取消。"], ["PROVIDER_SESSION_NOT_FOUND", "调用会话已失效。"], [null, "最近一次调用失败。"]]);
+    if (!isRecord(recent) || Object.keys(recent).sort().join(",") !== "completedAt,errorCode,publicError,source,status" ||
+        !["none", "succeeded", "failed"].includes(recent.status) || recent.source !== "gateway_invocation_history" ||
+        (recent.status === "none" ? recent.completedAt !== null : !validTimestamp(recent.completedAt)) ||
+        (recent.status === "failed" ? !messages.has(recent.errorCode) || messages.get(recent.errorCode) !== recent.publicError : recent.errorCode !== null || recent.publicError !== null)) {
+      throw new AdminApiError(code, 502);
+    }
+    fields.recentInvocation = { status: recent.status, completedAt: recent.completedAt, errorCode: recent.errorCode, publicError: recent.publicError, source: recent.source };
+  }
+  if (Object.hasOwn(value, "lastFailure")) {
+    const failure = value.lastFailure;
+    if (failure === null) fields.lastFailure = null;
+    else {
+      if (!isRecord(failure) || Object.keys(failure).sort().join(",") !== "completedAt,errorCode,publicError,source") throw new AdminApiError(code, 502);
+      const validated = safeAgentDiagnostics({recentInvocation: {...failure, status: "failed"}}, code).recentInvocation;
+      fields.lastFailure = { completedAt: validated.completedAt, errorCode: validated.errorCode, publicError: validated.publicError, source: validated.source };
+    }
+  }
+  return fields;
+}
+
 function validateAgentCatalog(value) {
   if (
     !isRecord(value) ||
@@ -350,20 +385,35 @@ function validateAgentCatalog(value) {
     ) {
       throw new AdminApiError("ADMIN_AGENTS_INVALID", 502);
     }
-    byRef.set(safe.agentRef, safe);
+    byRef.set(safe.agentRef, { ...safe, ...safeAgentDiagnostics(agent, "ADMIN_AGENTS_INVALID"), lastCheckedAt: agent.lastCheckedAt, publicProblem: agent.publicProblem, activeTurnCount: agent.activeTurnCount });
   }
   const agents = APPROVED_ADMIN_AGENTS.map((approved) => {
     const safe = byRef.get(approved.agentRef);
     if (safe === undefined) {
       throw new AdminApiError("ADMIN_AGENTS_INVALID", 502);
     }
-    const available = safe.status !== "problem";
+    const agent = safe;
+    const unavailable = ["unknown", "offline", "degraded"].includes(agent.healthStatus) || agent.publicProblem === "Agent 尚未配置。" || agent.publicProblem === "Agent 当前无法连接。";
+    const available = !unavailable;
+    const availabilityLabel = safe.status === "working" ? "处理中" : safe.status === "idle" ? "在线空闲" : ({
+      "Agent 尚未配置。": "尚未接入",
+      "Agent 当前无法连接。": "连接异常",
+      "Agent 任务执行超时。": "任务超时",
+      "Agent 最近一次调用失败。": "最近任务失败"
+    })[agent.publicProblem] ?? "状态待确认";
     return {
       agentRef: approved.agentRef,
       displayName: approved.displayName,
       system: approved.system,
       runtime: available ? "available" : "unavailable",
-      runtimeLabel: available ? "可用" : "不可用"
+      runtimeLabel: available ? "可用" : "不可用",
+      status: safe.status,
+      statusLabel: safe.statusLabel,
+      availabilityLabel,
+      lastCheckedAt: agent.lastCheckedAt,
+      publicProblem: agent.publicProblem,
+      activeTurnCount: agent.activeTurnCount,
+      ...safeAgentDiagnostics(agent, "ADMIN_AGENTS_INVALID")
     };
   });
   return { protocolVersion: 1, agents };
@@ -488,6 +538,9 @@ export function createAdminApi({
       return { mode: value.mode };
     },
 
+    async account() { return request("/api/v1/admin/account"); },
+    async setupAccount(body) { return request("/api/v1/admin/account", {method:"POST",body,expectedStatus:201}); },
+    async login(body) { return request("/api/v1/admin/login", {method:"POST",body}); },
     async activate(value) {
       if (!cookieSession) {
         throw new AdminApiError("ADMIN_COOKIE_SESSION_REQUIRED", 401);
@@ -634,6 +687,20 @@ export function createAdminApi({
         throw new AdminApiError("ADMIN_PREVIEW_PERSISTENCE_INVALID", 502);
       }
       return value;
+    },
+
+    async dshModelConfig({ signal } = {}) {
+      requireEntryCredential(validatedCredential, cookieSession);
+      return normalizeDshModelConfig(await request("/api/v1/admin/dsh-model-config", { signal }));
+    },
+    async updateDshModelConfig(body, { signal } = {}) {
+      requireEntryCredential(validatedCredential, cookieSession);
+      return normalizeDshModelConfig(await request("/api/v1/admin/dsh-model-config", {method:"PUT",body,signal}));
+    },
+
+    async providerCosts({ signal } = {}) {
+      requireEntryCredential(validatedCredential, cookieSession);
+      return normalizeProviderCostsResponse(await request("/api/v1/admin/provider-costs", { signal }));
     },
 
     async members() {

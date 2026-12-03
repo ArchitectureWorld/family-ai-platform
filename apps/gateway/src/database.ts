@@ -1,3 +1,4 @@
+import { PROJECT_TRANSFER_SCHEMA_SQL } from "./projectTransferMigration.js";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { MessageEnvelope } from "@family-ai/contracts";
@@ -1358,6 +1359,167 @@ function applyMigrationV15(db: GatewayDatabase): void {
   }
 }
 
+const MIGRATION_V16 = `CREATE TABLE federation_work_authorizations (
+      reference_hash TEXT PRIMARY KEY CHECK(length(reference_hash) = 64),
+      context_ref TEXT NOT NULL REFERENCES federation_actor_contexts(context_ref) ON DELETE CASCADE,
+      work_ref TEXT NOT NULL REFERENCES work_conversations(work_conversation_ref),
+      operation TEXT NOT NULL CHECK(operation IN ('create', 'revoke')),
+      payload_hash TEXT NOT NULL CHECK(length(payload_hash) = 64),
+      source_sequence INTEGER NOT NULL CHECK(source_sequence >= 0),
+      expires_at TEXT NOT NULL
+    );
+    CREATE INDEX federation_work_authorizations_expiry_idx ON federation_work_authorizations(expires_at);`;
+
+function applyMigrationV16(db: GatewayDatabase): void {
+  db.transaction(() => {
+    db.exec(MIGRATION_V16);
+    db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(16, ?)").run(new Date().toISOString());
+  })();
+}
+
+const MIGRATION_V17 = `ALTER TABLE federation_work_authorizations RENAME TO federation_work_authorizations_v16;
+      DROP INDEX federation_work_authorizations_expiry_idx;
+      CREATE TABLE federation_work_authorizations (
+        reference_hash TEXT PRIMARY KEY CHECK(length(reference_hash) = 64),
+        context_ref TEXT NOT NULL REFERENCES federation_actor_contexts(context_ref) ON DELETE CASCADE,
+        work_ref TEXT NOT NULL REFERENCES work_conversations(work_conversation_ref),
+        operation TEXT NOT NULL CHECK(operation IN ('create', 'revoke', 'review')),
+        payload_hash TEXT NOT NULL CHECK(length(payload_hash) = 64),
+        source_sequence INTEGER NOT NULL CHECK(source_sequence >= 0),
+        expires_at TEXT NOT NULL
+      );
+      INSERT INTO federation_work_authorizations SELECT * FROM federation_work_authorizations_v16;
+      DROP TABLE federation_work_authorizations_v16;
+      CREATE INDEX federation_work_authorizations_expiry_idx ON federation_work_authorizations(expires_at);`;
+
+function applyMigrationV17(db: GatewayDatabase): void {
+  db.transaction(() => {
+    db.exec(MIGRATION_V17);
+    db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(17, ?)").run(new Date().toISOString());
+  })();
+}
+
+
+const MIGRATION_V18 = `
+CREATE TABLE interaction_threads_v18 (
+  thread_ref TEXT PRIMARY KEY,
+  person_ref TEXT NOT NULL REFERENCES persons(person_ref) ON DELETE CASCADE,
+  family_ref TEXT REFERENCES families(family_ref) ON DELETE CASCADE,
+  agent_ref TEXT NOT NULL DEFAULT 'agent:personal-assistant' REFERENCES agents(agent_ref),
+  entry_audience TEXT NOT NULL DEFAULT 'personal' CHECK(entry_audience IN ('personal','family_admin')),
+  thread_kind TEXT NOT NULL CHECK(thread_kind IN ('home_chat','work','personal_chat')),
+  last_sequence INTEGER NOT NULL DEFAULT 0 CHECK(last_sequence >= 0),
+  created_at TEXT NOT NULL,
+  last_active_at TEXT NOT NULL,
+  CHECK((entry_audience='personal' AND family_ref IS NULL) OR (entry_audience='family_admin' AND family_ref IS NOT NULL)),
+  CHECK(thread_kind<>'personal_chat' OR entry_audience='personal')
+);
+INSERT INTO interaction_threads_v18 SELECT * FROM interaction_threads;
+`;
+const PERSONAL_CHAT_TABLES_V18 = `
+CREATE UNIQUE INDEX interaction_threads_native_identity_idx ON interaction_threads(thread_ref,person_ref,agent_ref,entry_audience,thread_kind);
+CREATE TABLE personal_chat_conversations (
+ chat_ref TEXT PRIMARY KEY,
+ thread_ref TEXT NOT NULL UNIQUE,
+ person_ref TEXT NOT NULL,
+ agent_ref TEXT NOT NULL,
+ entry_audience TEXT NOT NULL CHECK(entry_audience='personal'),
+ thread_kind TEXT NOT NULL CHECK(thread_kind='personal_chat'),
+ title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 120),
+ created_at TEXT NOT NULL,
+ UNIQUE(chat_ref,person_ref,agent_ref),
+ FOREIGN KEY(thread_ref,person_ref,agent_ref,entry_audience,thread_kind) REFERENCES interaction_threads(thread_ref,person_ref,agent_ref,entry_audience,thread_kind) ON DELETE CASCADE
+);
+CREATE INDEX personal_chat_owner_created_idx ON personal_chat_conversations(person_ref,agent_ref,entry_audience,created_at DESC,chat_ref DESC);
+CREATE TABLE personal_chat_create_receipts (
+ person_ref TEXT NOT NULL,
+ agent_ref TEXT NOT NULL,
+ entry_audience TEXT NOT NULL CHECK(entry_audience='personal'),
+ operation TEXT NOT NULL CHECK(operation='create-personal-chat'),
+ command_key TEXT NOT NULL,
+ payload_hash TEXT NOT NULL,
+ chat_ref TEXT NOT NULL,
+ created_at TEXT NOT NULL,
+ PRIMARY KEY(person_ref,agent_ref,entry_audience,operation,command_key),
+ FOREIGN KEY(chat_ref,person_ref,agent_ref) REFERENCES personal_chat_conversations(chat_ref,person_ref,agent_ref) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX work_conversations_native_owner_idx ON work_conversations(work_conversation_ref,person_ref,agent_ref);
+CREATE TABLE personal_chat_work_conversions (
+ conversion_ref TEXT PRIMARY KEY,
+ person_ref TEXT NOT NULL,
+ agent_ref TEXT NOT NULL,
+ chat_ref TEXT NOT NULL,
+ work_conversation_ref TEXT NOT NULL UNIQUE,
+ decisions_json TEXT NOT NULL CHECK(json_valid(decisions_json) AND json_type(decisions_json)='array'),
+ open_questions_json TEXT NOT NULL CHECK(json_valid(open_questions_json) AND json_type(open_questions_json)='array'),
+ created_at TEXT NOT NULL,
+ FOREIGN KEY(chat_ref,person_ref,agent_ref) REFERENCES personal_chat_conversations(chat_ref,person_ref,agent_ref),
+ FOREIGN KEY(work_conversation_ref,person_ref,agent_ref) REFERENCES work_conversations(work_conversation_ref,person_ref,agent_ref)
+);
+CREATE TABLE personal_chat_work_conversion_messages (
+ conversion_ref TEXT NOT NULL REFERENCES personal_chat_work_conversions(conversion_ref) ON DELETE CASCADE,
+ message_ref TEXT NOT NULL REFERENCES thread_messages(message_ref),
+ source_order INTEGER NOT NULL CHECK(source_order>=0),
+ PRIMARY KEY(conversion_ref,message_ref),
+ UNIQUE(conversion_ref,source_order)
+);
+`;
+function quotedIdentifier(name: string): string { return `"${name.replaceAll('"','""')}"`; }
+function migrationRows(db: GatewayDatabase, tables: string[]): Map<string,string> {
+ return new Map(tables.map(name => [name, JSON.stringify(db.prepare(`SELECT * FROM ${quotedIdentifier(name)}`).all().map(row => JSON.stringify(row)).sort())]));
+}
+const MIGRATION_V19 = `
+CREATE TABLE attachment_upload_command_receipts (
+ family_ref TEXT NOT NULL REFERENCES families(family_ref),
+ person_ref TEXT NOT NULL REFERENCES persons(person_ref),
+ command_key TEXT NOT NULL CHECK(length(command_key) BETWEEN 1 AND 200),
+ payload_hash TEXT NOT NULL CHECK(length(payload_hash)=64 AND payload_hash NOT GLOB '*[^a-f0-9]*'),
+ expected_sha256 TEXT NOT NULL CHECK(length(expected_sha256)=64 AND expected_sha256 NOT GLOB '*[^a-f0-9]*'),
+ attachment_ref TEXT NOT NULL UNIQUE REFERENCES attachments(attachment_ref),
+ original_expires_at TEXT NOT NULL,
+ created_at TEXT NOT NULL,
+ PRIMARY KEY(family_ref,person_ref,command_key)
+);
+CREATE TABLE chat_work_command_receipts (
+ person_ref TEXT NOT NULL REFERENCES persons(person_ref),
+ agent_ref TEXT NOT NULL REFERENCES agents(agent_ref),
+ source_kind TEXT NOT NULL CHECK(source_kind IN ('personal','home')),
+ source_ref TEXT NOT NULL,
+ command_key TEXT NOT NULL CHECK(length(command_key) BETWEEN 1 AND 200),
+ payload_hash TEXT NOT NULL CHECK(length(payload_hash)=64 AND payload_hash NOT GLOB '*[^a-f0-9]*'),
+ work_conversation_ref TEXT NOT NULL REFERENCES work_conversations(work_conversation_ref),
+ result_json TEXT NOT NULL CHECK(json_valid(result_json) AND json_type(result_json)='object'),
+ created_at TEXT NOT NULL,
+ PRIMARY KEY(person_ref,agent_ref,source_kind,source_ref,command_key)
+);
+`;
+function applyMigrationV19(db: GatewayDatabase): void {
+  db.exec(MIGRATION_V19);
+  db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(19,?)').run(new Date().toISOString());
+}
+
+function applyMigrationV18(db: GatewayDatabase): void {
+ // openGatewayDatabase owns the outer EXCLUSIVE transaction with FK checks before commit.
+ db.transaction(() => {
+  const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name<>'schema_migrations' ORDER BY name").all() as {name:string}[]).map(row=>row.name);
+  const before = migrationRows(db,tables);
+  const triggers = db.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL ORDER BY name").all() as {name:string;sql:string}[];
+  const indexes = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='interaction_threads' AND sql IS NOT NULL ORDER BY name").all() as {sql:string}[];
+  for(const trigger of triggers) db.exec(`DROP TRIGGER ${quotedIdentifier(trigger.name)}`);
+  db.exec(MIGRATION_V18);
+  const copied = migrationRows(db,['interaction_threads_v18']).get('interaction_threads_v18');
+  if(copied !== before.get('interaction_threads')) throw new Error('GATEWAY_V18_THREAD_COPY_MISMATCH');
+  db.exec('DROP TABLE interaction_threads; ALTER TABLE interaction_threads_v18 RENAME TO interaction_threads;');
+  for(const index of indexes) db.exec(index.sql);
+  for(const trigger of triggers) db.exec(trigger.sql);
+  db.exec(PERSONAL_CHAT_TABLES_V18);
+  const after = migrationRows(db,tables);
+  for(const [name,rows] of before) if(after.get(name)!==rows) throw new Error('GATEWAY_V18_DATA_PRESERVATION_FAILED');
+  if((db.pragma('foreign_key_check') as unknown[]).length) throw new Error('GATEWAY_V18_FOREIGN_KEYS_INVALID');
+  db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(18,?)').run(new Date().toISOString());
+ })();
+}
+
 function latestMigrationVersion(db: GatewayDatabase): number {
   const row = db
     .prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1")
@@ -1365,9 +1527,11 @@ function latestMigrationVersion(db: GatewayDatabase): number {
   return row?.version ?? 0;
 }
 
+const MIGRATION_V20 = PROJECT_TRANSFER_SCHEMA_SQL;
+
 function applyMigrations(
   db: GatewayDatabase,
-  migrationLimit: 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
+  migrationLimit: 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
 ): void {
   const ledgerExists = db
     .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
@@ -1465,6 +1629,75 @@ function applyMigrations(
   if (latest === 14 && migrationLimit >= 15) {
     applyMigrationV15(db);
     latest = 15;
+  }
+  if (latest === 15 && migrationLimit >= 16) {
+    applyMigrationV16(db);
+    latest = 16;
+  }
+  if (latest === 16 && migrationLimit >= 17) {
+    applyMigrationV17(db);
+    latest = 17;
+  }
+  if (latest === 17 && migrationLimit >= 18) {
+    applyMigrationV18(db);
+    latest = 18;
+  }
+  if (latest === 18 && migrationLimit >= 19) {
+    applyMigrationV19(db);
+    latest = 19;
+  }
+  if (latest === 19 && migrationLimit >= 20) {
+    db.exec(MIGRATION_V20);
+    db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(20,?)").run(new Date().toISOString());
+    latest = 20;
+  }
+  const MIGRATION_V21 = `CREATE TABLE federation_invocation_results (
+        invocation_ref TEXT PRIMARY KEY REFERENCES agent_invocation_audit(invocation_ref),
+        protocol_version INTEGER NOT NULL CHECK(protocol_version = 1),
+        result_json TEXT,
+        CHECK(result_json IS NULL OR json_valid(result_json))
+      );`;
+  if (latest === 20 && migrationLimit >= 21) {
+    db.transaction(() => {
+      db.exec(MIGRATION_V21);
+      db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(21,?)").run(new Date().toISOString());
+    })();
+    latest = 21;
+  }
+  if (latest === 21 && migrationLimit >= 22) {
+    db.transaction(() => {
+      const MIGRATION_V22 = `CREATE TABLE admin_password_accounts (
+        person_ref TEXT PRIMARY KEY REFERENCES persons(person_ref),
+        login_id TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE admin_login_throttle (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        failed_attempts INTEGER NOT NULL DEFAULT 0,
+        window_started_at INTEGER NOT NULL
+      );`;
+      db.exec(MIGRATION_V22);
+      db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(22,?)").run(new Date().toISOString());
+    })();
+    latest = 22;
+  }
+  if (latest === 22 && migrationLimit >= 23) {
+    // The outer migration lease already holds EXCLUSIVE with FK enforcement disabled.
+    // Never rename the old parent first: that can retarget dependent FK definitions.
+    const MIGRATION_V23 = `CREATE TABLE provider_profiles_v23 (
+      provider_profile_ref TEXT PRIMARY KEY,
+      provider_kind TEXT NOT NULL CHECK (provider_kind IN ('fake', 'hermes', 'codex', 'dsh')),
+      display_name TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO provider_profiles_v23(provider_profile_ref,provider_kind,display_name,created_at)
+      SELECT provider_profile_ref,provider_kind,display_name,created_at FROM provider_profiles;
+    DROP TABLE provider_profiles;
+    ALTER TABLE provider_profiles_v23 RENAME TO provider_profiles;`;
+    db.exec(MIGRATION_V23);
+    db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(23,?)").run(new Date().toISOString());
+    latest = 23;
   }
   if (latest !== migrationLimit) {
     throw new Error(`Unsupported Gateway schema version: ${latest}`);

@@ -66,6 +66,7 @@ describe("Chat Work HTTP routes", () => {
       deviceToken,
       mode: "test",
       canvasWorkflowClient,
+      federationServices: [{ serviceRef: "service:canvas", product: "canvas", token: "fixture-only-canvas-service-token" }],
       now: () => currentNow
     });
   }
@@ -376,6 +377,17 @@ describe("Chat Work HTTP routes", () => {
       (message: { threadSequence: number }) => message.threadSequence
     )).toEqual([7, 8]);
     expect(older.json().nextBeforeSequence).toBe(7);
+  });
+
+  it('Home Chat conversion command survives concurrent replay and reopen, with changed hash and current mount denial',async()=>{
+    const chat=(await app.inject({url:'/api/v1/chat?timezone=UTC',headers:entryHeaders(personal)})).json().chat;
+    const sent=await app.inject({method:'POST',url:`/api/v1/threads/${encodeURIComponent(chat.threadRef)}/messages`,headers:entryHeaders(personal),payload:{protocolVersion:1,clientMessageId:'home-durable-conversion',occurredAt:currentNow.toISOString(),content:{type:'text',text:'Synthetic selected source'}}});expect(sent.statusCode,sent.body).toBe(201);
+    const command={protocolVersion:1,commandKey:'home-durable-command',title:'Synthetic Home Work',goal:'Selected messages',source:{homeChatStreamRef:chat.homeChatStreamRef,dailyEpisodeRef:null,messageRefs:[sent.json().message.messageRef]},decisions:[],openQuestions:[]};
+    const convert=(payload=command)=>app.inject({method:'POST',url:'/api/v1/chat/work-conversions',headers:entryHeaders(personal),payload});
+    const [one,two]=await Promise.all([convert(),convert()]);expect(one.statusCode,one.body).toBe(201);expect(two.json()).toEqual(one.json());expect((await convert({...command,goal:'Changed goal'})).statusCode).toBe(409);
+    await app.close();await openApp();expect((await convert()).json()).toEqual(one.json());
+    const db=openGatewayDatabase(databasePath,{intent:'test-create-or-existing',simulate:'gateway-existing'});try{expect(db.prepare('SELECT count(*) AS n FROM chat_work_conversions').get()).toEqual({n:1});expect(db.prepare('SELECT count(*) AS n FROM chat_work_command_receipts').get()).toEqual({n:1});}finally{db.close();}
+    const unmount=await app.inject({method:'DELETE',url:`/api/v1/admin/members/${encodeURIComponent(ownerPersonRef)}/agent-mounts/${encodeURIComponent(personal.agentRef)}`,headers:entryHeaders(admin)});expect(unmount.statusCode,unmount.body).toBe(200);expect((await convert()).statusCode).toBeGreaterThanOrEqual(400);
   });
 
   it("converts Chat references into a Work and reads a trusted progress snapshot after restart", async () => {

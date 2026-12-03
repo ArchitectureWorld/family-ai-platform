@@ -28,7 +28,9 @@ import {
 } from "@family-ai/contracts/federation";
 import {
   ControlledProcessError,
-  runControlledProcess
+  runControlledProcess,
+  brokerExecutionBudget,
+  invocationTraceId
 } from "@family-ai/provider-adapter-sdk";
 import {
   AGENT_TARGETS,
@@ -38,6 +40,12 @@ import {
   type AgentAvailability,
   type AgentTarget
 } from "./catalog.js";
+
+import {DurableDelivery,type DeliveryIntent,type RecoveryScope} from "./durableDelivery.js";
+import {createBoundedHealthProbe} from './boundedHealthProbe.js';
+import {DshBrokerDispatcher} from './dshDispatcher.js';
+import type {DshParallelRunner} from './dshParallelRunner.js';
+import { DirectSessionCheckpoints } from "./directCheckpoint.js";
 
 const MAX_REQUEST_BYTES = 128 * 1024;
 const DEFAULT_MAX_STDOUT_BYTES = 64 * 1024;
@@ -73,18 +81,39 @@ export interface AgentBrokerLogEntry {
     | "broker_started"
     | "broker_stopped"
     | "invocation_completed"
-    | "request_rejected";
+    | "request_rejected"
+    | "invocation_accepted"
+    | "process_dispatched"
+    | "process_finished"
+    | "hermes_phase";
   readonly agentRef?: string;
   readonly status?: AgentInvocationResultV1["status"];
   readonly code?: string;
+  readonly traceId?:string;
+  readonly elapsedMs?:number;
+  readonly budgetMs?:number;
+  readonly executionMs?:number;
+  readonly terminationGraceMs?:number;
+  readonly returnMarginMs?:number;
+  readonly phase?:string;
+  readonly childElapsedMs?:number;
+  readonly remainingExecutionMs?:number;
 }
 
 export interface AgentBrokerOptions {
+  /** Explicit server-owned registry; empty by default. Does not grant Family entitlements. */
+  readonly dshRunners?: ReadonlyMap<string,DshParallelRunner>;
+  /** Internal test optin only; does not advertise cancellation capability. */
+  readonly dshCancellationAgents?: readonly string[];
+  readonly dshDisplayNames?: ReadonlyMap<string,string>;
+  readonly dshRuntimeProbe?: (agentRef:string)=>Promise<boolean>;
   readonly runtimeDirectory: string;
   readonly socketPath: string;
   readonly executable: string;
   readonly prefixArgs?: readonly string[];
   readonly processCwd?: (target: AgentTarget) => string;
+  readonly checkpointHome?: (target: AgentTarget) => string;
+  readonly nativeRuntimeRoot?: string;
   readonly runtimeProbe?: (target: AgentTarget, executable: string) => Promise<boolean>;
   readonly clock?: () => Date;
   readonly logger?: (entry: AgentBrokerLogEntry) => void;
@@ -140,9 +169,12 @@ interface ClaimedMarker {
 interface ActiveInvocation {
   readonly abortController: AbortController;
   completion: Promise<void>;
+  readonly invocation: AgentInvocationRequestV1;
+  result?: AgentInvocationResultV1;
 }
 
 interface ConnectorOptions {
+  readonly nativeRuntimeRoot?: string;
   readonly executable: string;
   readonly prefixArgs: readonly string[];
   readonly processCwd: (target: AgentTarget) => string;
@@ -151,6 +183,7 @@ interface ConnectorOptions {
   readonly maxStderrBytes: number;
   readonly maxConcurrency: number;
   readonly terminationGraceMs: number;
+  readonly logger?:((entry:AgentBrokerLogEntry)=>void)|undefined;
 }
 
 interface SocketLifecycle {
@@ -215,11 +248,23 @@ export class HermesStdinConnector {
     this.options = options;
   }
 
+  async controlNative(target:AgentTarget,scope:{actorContextRef:string;product:string;agentRef:string;localSessionRef:string},operation:string,input:{externalSessionRef?:string;checkpointRef?:string;historySha256?:string}):Promise<object> {
+    const resume=input.externalSessionRef===undefined?undefined:rawSessionId(target,input.externalSessionRef);
+    const result=await runControlledProcess({executable:this.options.executable,prefixArgs:this.options.prefixArgs,args:[],cwd:this.options.processCwd(target),allowedEnvironment:[["HERMES_HOME",target.home]],stdin:JSON.stringify({protocolVersion:1,profile:target.profile,query:"__broker_session_control__",nativeScope:scope,nativeOperation:operation,...(this.options.nativeRuntimeRoot===undefined?{}:{nativeRuntimeRoot:this.options.nativeRuntimeRoot}),...(resume===undefined?{}:{resume}),...(input.checkpointRef===undefined?{}:{checkpointRef:input.checkpointRef}),...(input.historySha256===undefined?{}:{historySha256:input.historySha256})})+"\n",timeoutMs:30_000,terminationGraceMs:this.options.terminationGraceMs,maxStdoutBytes:MAX_REQUEST_BYTES,maxStderrBytes:DEFAULT_MAX_STDERR_BYTES,maxStdinBytes:MAX_REQUEST_BYTES,maxConcurrency:this.options.maxConcurrency});
+    if(result.exitCode!==0 || result.aborted || result.timedOut)throw new Error("CHECKPOINT_UNAVAILABLE");
+    const parsed=JSON.parse(result.stdout) as {error?:{code?:string};sessionId?:string};
+    if(parsed.error)throw new Error(parsed.error.code ?? "CHECKPOINT_UNAVAILABLE");
+    if(!parsed.sessionId || !/^hermes-native-[a-f0-9]{32}$/.test(parsed.sessionId))throw new Error("CHECKPOINT_RESPONSE_INVALID");
+    const {sessionId,...rest}=parsed;
+    return {...rest,externalSessionRef:scopedExternalSessionRef(target,sessionId)};
+  }
+
   async invoke(
     target: AgentTarget,
     request: AgentInvocationRequestV1,
     abortSignal?: AbortSignal,
-    deadlineAt = Date.now() + request.timeoutMs
+    deadlineAt = Date.now() + request.timeoutMs,
+    delivery?: {store:DurableDelivery;intent:DeliveryIntent}
   ): Promise<AgentInvocationResultV1> {
     const continuationSession = request.externalSessionRef
       ? rawSessionId(target, request.externalSessionRef)
@@ -233,10 +278,17 @@ export class HermesStdinConnector {
       );
     }
 
+    const started=deadlineAt-request.timeoutMs,traceId=invocationTraceId(request.invocationRef,request.correlationRef);
+    const budget=brokerExecutionBudget(request.timeoutMs,this.options.terminationGraceMs);
     const frame = {
+      traceId,
       protocolVersion: 1,
       profile: target.profile,
       query: request.prompt,
+      nativeScope:{actorContextRef:request.actorContextRef,product:request.product,agentRef:request.agentRef,localSessionRef:request.localSessionRef},
+      ...(delivery===undefined?{}:{nativeDelivery:delivery.intent}),
+      nativeAudit:{invocationRef:request.invocationRef,correlationRef:request.correlationRef},
+      ...(this.options.nativeRuntimeRoot===undefined?{}:{nativeRuntimeRoot:this.options.nativeRuntimeRoot}),
       ...(continuationSession === undefined
         ? {}
         : { resume: continuationSession })
@@ -245,23 +297,28 @@ export class HermesStdinConnector {
     let abortCause: "deadline" | "cancelled" | undefined;
     const cancel = () => {
       abortCause ??= "cancelled";
+      if(delivery)delivery.store.fence(delivery.intent);
       processAbort.abort();
     };
     if (abortSignal?.aborted) cancel();
     else abortSignal?.addEventListener("abort", cancel, { once: true });
-    const remainingMs = Math.max(0, deadlineAt - Date.now());
+    const remainingMs = Math.max(0, deadlineAt-budget.terminationGraceMs-budget.returnMarginMs-Date.now());
     let deadline: NodeJS.Timeout | undefined;
     if (remainingMs === 0) {
       abortCause ??= "deadline";
+      if(delivery)delivery.store.fence(delivery.intent);
       processAbort.abort();
     } else {
       deadline = setTimeout(() => {
         abortCause ??= "deadline";
-        processAbort.abort();
+        if(delivery)delivery.store.fence(delivery.intent);
+      processAbort.abort();
       }, remainingMs);
     }
 
     try {
+      safeLog(this.options.logger,{event:'process_dispatched',agentRef:target.agentRef,traceId,elapsedMs:Date.now()-started,budgetMs:request.timeoutMs,remainingExecutionMs:remainingMs,...budget});
+      if(remainingMs===0)return failedInvocation(target,request,this.options.clock,'PROVIDER_TIMEOUT');
       const result = await runControlledProcess({
         executable: this.options.executable,
         prefixArgs: this.options.prefixArgs,
@@ -270,13 +327,19 @@ export class HermesStdinConnector {
         allowedEnvironment: [["HERMES_HOME", target.home]],
         stdin: `${JSON.stringify(frame)}\n`,
         abortSignal: processAbort.signal,
+        ...(delivery===undefined?{}:{onBeforeTerminate:()=>delivery.store.fence(delivery.intent)}),
         timeoutMs: Math.max(1, remainingMs),
-        terminationGraceMs: this.options.terminationGraceMs,
+        terminationGraceMs: budget.terminationGraceMs,
         maxStdoutBytes: this.options.maxStdoutBytes,
         maxStderrBytes: this.options.maxStderrBytes,
         maxStdinBytes: MAX_REQUEST_BYTES,
         maxConcurrency: this.options.maxConcurrency
       });
+      safeLog(this.options.logger,{event:'process_finished',agentRef:target.agentRef,traceId,elapsedMs:Math.max(0,Date.now()-started)});
+      for(const line of result.stderr.split('\n')){
+        if(!line.startsWith('broker_phase:'))continue;
+        try{const phase=JSON.parse(line.slice('broker_phase:'.length));if(Object.keys(phase).sort().join(',')==='elapsedMs,phase,traceId'&&phase.traceId===traceId&&Number.isInteger(phase.elapsedMs)&&phase.elapsedMs>=0&&phase.elapsedMs<=request.timeoutMs+5000&&['frame_validated','profile_scoped','cli_import_started','cli_import_ready','cli_started','cli_completed','direct_chat_started','direct_chat_completed'].includes(phase.phase))safeLog(this.options.logger,{event:'hermes_phase',agentRef:target.agentRef,traceId,phase:phase.phase,elapsedMs:Math.max(0,Date.now()-started),childElapsedMs:phase.elapsedMs});}catch{/* Never log private or malformed stderr. */}
+      }
       if (result.timedOut || result.aborted) {
         return failedInvocation(
           target,
@@ -288,6 +351,7 @@ export class HermesStdinConnector {
         );
       }
 
+      if(delivery){const recovered=delivery.store.recover(delivery.intent);if(recovered?.status==="succeeded")return recovered;}
       const sessionMatches = [...result.stderr.matchAll(HERMES_SESSION_LINE)];
       const sessionId =
         sessionMatches.length === 1 ? sessionMatches[0]?.[1] : undefined;
@@ -329,6 +393,8 @@ export class HermesStdinConnector {
         );
       }
 
+      // Toolful turns omit worker receipts; validated live completion still becomes
+      // an immutable Node terminal through the normal result path.
       return agentInvocationResultV1Schema.parse({
         protocolVersion: 1,
         invocationRef: request.invocationRef,
@@ -345,6 +411,7 @@ export class HermesStdinConnector {
           error.code === "STDERR_LIMIT_EXCEEDED")
           ? "PROVIDER_RESPONSE_INVALID"
           : "PROVIDER_UNAVAILABLE";
+      safeLog(this.options.logger,{event:"process_finished",agentRef:target.agentRef,traceId,elapsedMs:Math.max(0,Date.now()-started),code});
       return failedInvocation(target, request, this.options.clock, code);
     } finally {
       if (deadline) clearTimeout(deadline);
@@ -882,6 +949,8 @@ async function defaultServiceProbe(
 }
 
 export function createAgentBroker(options: AgentBrokerOptions): AgentBroker {
+  const dshRunners = new Map(options.dshRunners);
+  const dsh = new DshBrokerDispatcher(dshRunners,options.maxConcurrency ?? 2,options.dshCancellationAgents ?? []);
   const clock = options.clock ?? (() => new Date());
   const maxConcurrency = options.maxConcurrency ?? 2;
   if (
@@ -904,6 +973,7 @@ export function createAgentBroker(options: AgentBrokerOptions): AgentBroker {
     hooks: options.lifecycleTestHooks ?? {}
   };
   const connector = new HermesStdinConnector({
+    ...(options.nativeRuntimeRoot===undefined?{}:{nativeRuntimeRoot:options.nativeRuntimeRoot}),
     executable: options.executable,
     prefixArgs: options.prefixArgs ?? [],
     processCwd: options.processCwd ?? ((target) => target.home),
@@ -912,7 +982,8 @@ export function createAgentBroker(options: AgentBrokerOptions): AgentBroker {
     maxStderrBytes: options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES,
     maxConcurrency,
     terminationGraceMs:
-      options.terminationGraceMs ?? DEFAULT_TERMINATION_GRACE_MS
+      options.terminationGraceMs ?? DEFAULT_TERMINATION_GRACE_MS,
+    logger:options.logger
   });
   const runtimeProbe =
     options.runtimeProbe ??
@@ -933,33 +1004,99 @@ export function createAgentBroker(options: AgentBrokerOptions): AgentBroker {
     return new Map(results);
   };
 
+  const dshHealth = createBoundedHealthProbe(options.dshRuntimeProbe ?? (async () => false));
+  const descriptors = async () => agentDescriptors(await statuses(),clock(),await Promise.all([...dshRunners.keys()].map(async agentRef=>({agentRef,displayName:options.dshDisplayNames?.get(agentRef)??agentRef,status:(await dshHealth(agentRef))?'available' as const:'unavailable' as const}))));
+  const checkpointHome = options.checkpointHome ?? ((target:AgentTarget) => target.profile === "default" ? target.home : join(target.home,"profiles",target.profile));
+  const deliveryStore=new DurableDelivery(options.runtimeDirectory);
   const activeInvocations = new Set<ActiveInvocation>();
+  const sessionControlLocks = new Set<string>();
+  const sessionKey = (r: {actorContextRef:string;product:string;agentRef:string;localSessionRef:string}) => JSON.stringify([r.actorContextRef,r.product,r.agentRef,r.localSessionRef]);
+  // Bounded, process-local terminal receipts. Gateway owns durable audit state.
+  const controlReceipts = new Map<string, ActiveInvocation>();
+  const controlScope = (r: Pick<AgentInvocationRequestV1,"product" | "actorContextRef" | "agentRef" | "localSessionRef" | "invocationRef" | "correlationRef">) => JSON.stringify([r.product,r.actorContextRef,r.agentRef,r.localSessionRef,r.invocationRef,r.correlationRef]);
   let admittedInvocations = 0;
   let acceptingInvocations = false;
   const server = http.createServer(async (request, response) => {
     const receivedAt = Date.now();
+    let bodyPromise:Promise<unknown>|undefined;
+    const readBody=()=>bodyPromise??=(readJson(request));
     try {
+      if(request.method==='POST' && ['/v1/invocations','/v1/invocations/recover','/v1/invocations/cancel','/v1/sessions/describe','/v1/sessions/checkpoint','/v1/sessions/restore'].includes(request.url??'')) {
+        let body:unknown; try{body=await readBody();}catch{ /* Preserve the existing route-specific validation below. */ }
+        const ref=body && typeof body==='object' ? (body as {agentRef?:unknown}).agentRef : undefined;
+        if(typeof ref==='string' && dsh.has(ref)) {
+          if(request.url==='/v1/invocations'&&!acceptingInvocations){sendJson(response,503,publicRequestError('BROKER_UNAVAILABLE','服务未启动。'));return;}
+          const dispatched=await dsh.dispatch(request.url!,body,request.headers['x-broker-durable-request-sha256'], request.headers['x-broker-dsh-invocation-proof']);
+          if(dispatched){if(dispatched.status===204){response.writeHead(204);response.end();}else sendJson(response,dispatched.status,dispatched.body);return;}
+        }
+      }
       if (request.method === "GET" && request.url === "/v1/health") {
-        const descriptors = agentDescriptors(await statuses(), clock());
-        const healthy = descriptors.every(
+        const entries = await descriptors();
+        const healthy = entries.every(
           (descriptor) => descriptor.status === "available"
         );
         sendJson(response, healthy ? 200 : 503, {
           status: healthy ? "ok" : "degraded",
-          agents: descriptors
+          agents: entries
         });
         return;
       }
       if (request.method === "GET" && request.url === "/v1/agents") {
         sendJson(response, 200, {
-          agents: agentDescriptors(await statuses(), clock())
+          agents: await descriptors()
         });
+        return;
+      }
+      if(request.method === "POST" && ["/v1/sessions/describe","/v1/sessions/checkpoint","/v1/sessions/restore"].includes(request.url ?? "")) {
+        let candidate:Record<string,unknown>;try {candidate=await readBody() as Record<string,unknown>;}catch{sendJson(response,400,publicRequestError("CHECKPOINT_INVALID","检查点请求无效。"));return;}
+        const operation=request.url!.split("/").at(-1)!;
+        const allowed=operation==="restore"?["protocolVersion","product","actorContextRef","agentRef","localSessionRef","checkpointRef","historySha256"]:operation==="checkpoint"?["protocolVersion","product","actorContextRef","agentRef","localSessionRef","externalSessionRef","historySha256"]:["protocolVersion","product","actorContextRef","agentRef","localSessionRef","externalSessionRef"];
+        if(!candidate || typeof candidate!=="object" || Object.keys(candidate).sort().join(",")!==allowed.sort().join(",") || candidate.protocolVersion!==1 || typeof candidate.actorContextRef!=="string" || !/^actor-context:[a-z0-9][a-z0-9._:-]{1,126}$/.test(candidate.actorContextRef) || !["canvas","me","family"].includes(String(candidate.product)) || typeof candidate.agentRef!=="string" || typeof candidate.localSessionRef!=="string" || !/^local-session:[a-z0-9][a-z0-9._:-]{1,126}$/.test(candidate.localSessionRef) || (operation==="restore" ? typeof candidate.checkpointRef!=="string" || !/^checkpoint:[a-f0-9-]{36}$/.test(candidate.checkpointRef) : typeof candidate.externalSessionRef!=="string" || !/^external-session:[a-z0-9][a-z0-9._:-]{1,126}$/.test(candidate.externalSessionRef)) || (operation!=="describe" && (typeof candidate.historySha256!=="string" || !/^[a-f0-9]{64}$/.test(candidate.historySha256)))) {sendJson(response,400,publicRequestError("CHECKPOINT_INVALID","检查点请求无效。"));return;}
+        const target=resolveAgentTarget(candidate.agentRef);if(!target){sendJson(response,404,publicRequestError("CHECKPOINT_SCOPE_MISMATCH","会话不存在。"));return;}
+        const scope={actorContextRef:candidate.actorContextRef as string,product:String(candidate.product),agentRef:candidate.agentRef,localSessionRef:candidate.localSessionRef};
+        if(sessionControlLocks.has(sessionKey(scope)) || [...activeInvocations].some(active=>sessionKey(active.invocation)===sessionKey(scope))) {sendJson(response,409,publicRequestError("CHECKPOINT_BUSY","会话仍在执行。","conflict"));return;}
+        sessionControlLocks.add(sessionKey(scope));
+        try {
+          const checkpoints=new DirectSessionCheckpoints(checkpointHome(target),`external-session:hermes-${target.sessionScope}-`);
+          let result:object;
+          const input={...(candidate.externalSessionRef===undefined?{}:{externalSessionRef:String(candidate.externalSessionRef)}),...(candidate.checkpointRef===undefined?{}:{checkpointRef:String(candidate.checkpointRef)}),...(candidate.historySha256===undefined?{}:{historySha256:String(candidate.historySha256)})};
+          if(operation!=="restore" && String(candidate.externalSessionRef).includes("-hermes-native-")) {
+            result=await connector.controlNative(target,scope,operation,input);
+          } else {
+            try {result=operation==="restore"?await checkpoints.restore(scope,String(candidate.checkpointRef),String(candidate.historySha256)):operation==="checkpoint"?await checkpoints.checkpoint(scope,String(candidate.externalSessionRef),String(candidate.historySha256)):await checkpoints.describe(scope,String(candidate.externalSessionRef));}
+            catch(error){if(operation!=="restore" || (!(error instanceof Error && error.message==="CHECKPOINT_UNSUPPORTED") && (error as NodeJS.ErrnoException).code!=="ENOENT"))throw error;result=await connector.controlNative(target,scope,operation,input);}
+          }
+          sendJson(response,200,result);
+        }catch(error){const code=error instanceof Error && /^CHECKPOINT_[A-Z_]+$/.test(error.message)?error.message:"CHECKPOINT_UNAVAILABLE";sendJson(response,409,publicRequestError(code,"会话检查点不可用。","conflict"));} finally {sessionControlLocks.delete(sessionKey(scope));}
+        return;
+      }
+      if(request.method==="POST"&&request.url==="/v1/invocations/recover") {
+        let candidate:unknown;try{candidate=await readBody();}catch{}
+        if(!candidate||typeof candidate!=="object"||Array.isArray(candidate)){sendJson(response,400,publicRequestError("INVALID_REQUEST","请求格式无效。"));return;}
+        const r=candidate as RecoveryScope;const keys=["protocolVersion","actorContextRef","product","agentRef","localSessionRef","invocationRef","correlationRef","requestSha256","timeoutMs",...(r.externalSessionRef===undefined?[]:["externalSessionRef"])];
+        const {requestSha256,...base}=r;const valid=agentInvocationRequestV1Schema.safeParse({...base,prompt:"recovery"});
+        if(Object.keys(r).sort().join()!==keys.sort().join()||!valid.success||typeof requestSha256!=="string"||!/^[a-f0-9]{64}$/.test(requestSha256)){sendJson(response,400,publicRequestError("INVALID_REQUEST","请求格式无效。"));return;}
+        if([...activeInvocations].some(a=>controlScope(a.invocation)===controlScope(valid.data))){response.writeHead(204);response.end();return;}
+        const result=deliveryStore.recover(r);if(result)sendJson(response,200,result);else{response.writeHead(204);response.end();}return;
+      }
+      if (request.method === "POST" && request.url === "/v1/invocations/cancel") {
+        let candidate: unknown;
+        try { candidate = await readBody(); } catch { candidate = undefined; }
+        const parsed = agentInvocationRequestV1Schema.safeParse(candidate);
+        if (!parsed.success) { sendJson(response,400,publicRequestError("INVALID_REQUEST","请求格式无效。")); return; }
+        const receipt = controlReceipts.get(controlScope(parsed.data));
+        if (!receipt) { sendJson(response,404,publicRequestError("INVOCATION_NOT_FOUND","调用不存在。")); return; }
+        if (!receipt.result) receipt.abortController.abort();
+        // A cancellation receipt is emitted only after controlled process teardown.
+        await receipt.completion;
+        if (!receipt.result) throw new Error("invocation did not produce terminal result");
+        sendJson(response,200,receipt.result);
         return;
       }
       if (request.method === "POST" && request.url === "/v1/invocations") {
         let candidate: unknown;
         try {
-          candidate = await readJson(request);
+          candidate = await readBody();
         } catch {
           safeLog(options.logger, {
             event: "request_rejected",
@@ -985,11 +1122,12 @@ export function createAgentBroker(options: AgentBrokerOptions): AgentBroker {
           );
           return;
         }
-        const { externalSessionRef, ...requiredInvocation } = parsed.data;
-        const invocation: AgentInvocationRequestV1 =
-          externalSessionRef === undefined
-            ? requiredInvocation
-            : { ...requiredInvocation, externalSessionRef };
+        const { externalSessionRef, resultPersistence, ...requiredInvocation } = parsed.data;
+        const invocation: AgentInvocationRequestV1 = {
+          ...requiredInvocation,
+          ...(externalSessionRef === undefined ? {} : { externalSessionRef }),
+          ...(resultPersistence === undefined ? {} : { resultPersistence })
+        };
         const target = resolveAgentTarget(invocation.agentRef);
         if (!target) {
           safeLog(options.logger, {
@@ -1025,6 +1163,17 @@ export function createAgentBroker(options: AgentBrokerOptions): AgentBroker {
           return;
         }
 
+        if (invocation.externalSessionRef) {
+          try {
+            await new DirectSessionCheckpoints(checkpointHome(target),`external-session:hermes-${target.sessionScope}-`).describe({actorContextRef:invocation.actorContextRef,product:invocation.product,agentRef:invocation.agentRef,localSessionRef:invocation.localSessionRef},invocation.externalSessionRef);
+          } catch(error) {
+            if(error instanceof Error && ["CHECKPOINT_SCOPE_MISMATCH","CHECKPOINT_HISTORY_MISMATCH"].includes(error.message)) {
+              sendJson(response,409,publicRequestError(error.message,"会话历史或权限范围已变化。","conflict"));return;
+            }
+            // Legacy unbound and full Hermes sessions retain their existing runtime path.
+          }
+        }
+
         if (!acceptingInvocations) {
           sendJson(
             response,
@@ -1051,32 +1200,59 @@ export function createAgentBroker(options: AgentBrokerOptions): AgentBroker {
           );
           return;
         }
+        if(sessionControlLocks.has(sessionKey(invocation)) || [...activeInvocations].some(active=>sessionKey(active.invocation)===sessionKey(invocation))) {
+          sendJson(response,409,publicRequestError("CHECKPOINT_BUSY","会话仍在执行。","conflict"));return;
+        }
+        const controlKey = controlScope(invocation);
+        if (controlReceipts.has(controlKey)) {
+          sendJson(response,409,publicRequestError("INVOCATION_ALREADY_EXISTS","调用已存在。","conflict")); return;
+        }
+        // Do not evict active controls when retaining bounded terminal receipts.
+        if (controlReceipts.size >= 1024) {
+          const terminalKey = [...controlReceipts].find(([, receipt]) => receipt.result)?.[0];
+          if (terminalKey !== undefined) controlReceipts.delete(terminalKey);
+        }
+        const durableHash=request.headers["x-broker-durable-request-sha256"];
+        let delivery: {store:DurableDelivery;intent:DeliveryIntent}|undefined;
+        if(durableHash!==undefined){if(typeof durableHash!=="string"||invocation.resultPersistence!=="durable-v1"||!/^[a-f0-9]{64}$/.test(durableHash)){sendJson(response,400,publicRequestError("INVALID_REQUEST","请求格式无效。"));return;}delivery={store:deliveryStore,intent:deliveryStore.create(invocation,durableHash,receivedAt+invocation.timeoutMs-brokerExecutionBudget(invocation.timeoutMs,options.terminationGraceMs??DEFAULT_TERMINATION_GRACE_MS).terminationGraceMs-brokerExecutionBudget(invocation.timeoutMs,options.terminationGraceMs??DEFAULT_TERMINATION_GRACE_MS).returnMarginMs)};}
         admittedInvocations += 1;
+        const traceId=invocationTraceId(invocation.invocationRef,invocation.correlationRef);
+        safeLog(options.logger,{event:'invocation_accepted',agentRef:target.agentRef,traceId,elapsedMs:Math.max(0,Date.now()-receivedAt),budgetMs:invocation.timeoutMs});
 
         const invocationAbort = new AbortController();
         const active: ActiveInvocation = {
           abortController: invocationAbort,
-          completion: Promise.resolve()
+          completion: Promise.resolve(),
+          invocation
         };
         activeInvocations.add(active);
+        controlReceipts.set(controlKey,active);
         const abortInvocation = () => invocationAbort.abort();
         const abortDisconnectedResponse = () => {
           if (!response.writableEnded) abortInvocation();
         };
-        request.once("aborted", abortInvocation);
-        response.once("close", abortDisconnectedResponse);
+        if(!delivery){request.once("aborted", abortInvocation);
+        response.once("close", abortDisconnectedResponse);}
         active.completion = (async () => {
           try {
             const result = await connector.invoke(
               target,
               invocation,
               invocationAbort.signal,
-              receivedAt + invocation.timeoutMs
+              receivedAt + invocation.timeoutMs,
+              delivery
             );
+            if(delivery)delivery.store.terminal(delivery.intent,result);
+            active.result = result;
+            if (result.status === "succeeded") {
+              try { await new DirectSessionCheckpoints(checkpointHome(target),`external-session:hermes-${target.sessionScope}-`).bind({actorContextRef:invocation.actorContextRef,product:invocation.product,agentRef:invocation.agentRef,localSessionRef:invocation.localSessionRef},result.externalSessionRef,{prompt:invocation.prompt,output:result.output,invocationRef:invocation.invocationRef,correlationRef:invocation.correlationRef,completedAt:result.completedAt}); }
+              catch { /* Unsupported full Hermes modes remain invokable, never advertise snapshots. */ }
+            }
             safeLog(options.logger, {
               event: "invocation_completed",
               agentRef: target.agentRef,
-              status: result.status
+              status: result.status,
+              traceId,elapsedMs:Math.max(0,Date.now()-receivedAt)
             });
             if (!response.destroyed) sendJson(response, 200, result);
           } finally {

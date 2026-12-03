@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   PROTOCOL_VERSION,
   type MessageEnvelope,
-  type ProviderInvocationRequest,
-  type PublicError
+  type ProviderInvocationRequest
 } from "@family-ai/contracts";
 import type {
   ProviderAdapter,
@@ -15,18 +14,8 @@ import {
   type AuthenticatedDevice
 } from "./database.js";
 
-export class GatewayDomainError extends Error {
-  constructor(
-    readonly code: string,
-    readonly statusCode: number,
-    readonly category: PublicError["category"],
-    readonly retryable: boolean,
-    message: string
-  ) {
-    super(message);
-    this.name = "GatewayDomainError";
-  }
-}
+import { GatewayDomainError } from "./gatewayDomainError.js";
+export { GatewayDomainError } from "./gatewayDomainError.js";
 
 export interface SendResult {
   statusCode: number;

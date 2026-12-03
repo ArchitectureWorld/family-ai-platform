@@ -162,6 +162,8 @@ function bridgePath(url: string): boolean {
   return path === "/api/v1/web-entry/context" ||
     path === "/api/v1/web-entry/logout" ||
     path === "/api/v1/portal/context" ||
+    path === "/api/v1/personal-chats" ||
+    path.startsWith("/api/v1/personal-chats/") ||
     path === "/api/v1/chat" ||
     path.startsWith("/api/v1/chat/") ||
     path === "/api/v1/work-conversations" ||

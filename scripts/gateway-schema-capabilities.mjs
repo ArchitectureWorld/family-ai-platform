@@ -77,7 +77,7 @@ if (!Array.isArray(registry.snapshotFormat.read) || !registry.snapshotFormat.rea
   fail("SNAPSHOT_READ_ALLOWLIST_INVALID");
 }
 if (!Array.isArray(registry.schemas) || registry.schemas.length === 0) fail("SCHEMAS_MISSING");
-if (JSON.stringify(registry.protectedWalRecoverySchemaVersions) !== "[15]") fail("RECOVERY_SCHEMA_INVALID");
+if (JSON.stringify(registry.protectedWalRecoverySchemaVersions) !== "[21,22,23]") fail("RECOVERY_SCHEMA_INVALID");
 for (let index = 0; index < registry.schemas.length; index += 1) {
   const entry = registry.schemas[index];
   const expected = 3 + index;

@@ -132,3 +132,16 @@ describe("Agent management protocol v1", () => {
     ).toBe(false);
   });
 });
+
+it("keeps runtime availability separate from bounded historical invocation evidence", () => {
+  const agent = {agentRef:"agent:hermes-zzh",displayName:"助理甲",status:"idle",statusLabel:"空闲",activeTurnCount:0,lastCheckedAt:"2026-10-12T05:00:00.000Z",publicProblem:null,healthStatus:"online",healthCheckedAt:"2026-10-12T04:59:58.000Z",recentInvocation:{status:"failed",completedAt:"2026-10-10T05:00:00.000Z",errorCode:"PROVIDER_TIMEOUT",publicError:"调用超时。",source:"gateway_invocation_history"}};
+  const response = {protocolVersion:1,agents:[agent]};
+  expect(adminAgentCatalogResponseSchema.parse(response).agents[0]).toMatchObject({status:"idle",recentInvocation:{status:"failed"}});
+  for(const recent of [
+    {...agent.recentInvocation,errorCode:"/private/provider-secret"},
+    {...agent.recentInvocation,publicError:"token=PRIVATE"},
+    {...agent.recentInvocation,source:"provider-profile:private"},
+    {...agent.recentInvocation,status:"succeeded"},
+    {...agent.recentInvocation,status:"none",errorCode:null,publicError:null}
+  ]) expect(adminAgentCatalogResponseSchema.safeParse({protocolVersion:1,agents:[{...agent,recentInvocation:recent}]}).success).toBe(false);
+});

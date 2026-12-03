@@ -12,6 +12,7 @@ import {
   type AgentInvocationRequestV1
 } from "@family-ai/contracts";
 import {
+  BrokerSessionControlError,
   BrokerProviderAdapter,
   ProviderAdapterRouter
 } from "@family-ai/provider-adapter-sdk";
@@ -43,14 +44,14 @@ const agents = [
   },
   {
     agentRef: "agent:hermes-zzh",
-    displayName: "于途",
+    displayName: "助理甲",
     providerProfileRef: "provider-profile:broker-zzh",
     providerKind: "hermes" as const,
     system: false
   },
   {
     agentRef: "agent:hermes-nsy",
-    displayName: "乔晶晶",
+    displayName: "助理乙",
     providerProfileRef: "provider-profile:broker-nsy",
     providerKind: "hermes" as const,
     system: false
@@ -124,6 +125,11 @@ describe("Family federation routes", () => {
   let brokerRequests: AgentInvocationRequestV1[] = [];
   let brokerDelayMs = 0;
   let brokerFailure = false;
+  let brokerDropReply = false;
+  let brokerRecoveryQueries: Record<string, unknown>[] = [];
+  let brokerReceipt: Record<string, unknown> | null = null;
+  let brokerReceiptHash: string | undefined;
+  let brokerRecoveryDelayMs = 0;
 
   const actorRef = async (product: "canvas" | "me", entry: Entry): Promise<string> => {
     const response = await app.inject({
@@ -250,6 +256,7 @@ describe("Family federation routes", () => {
     brokerRequests = [];
     brokerDelayMs = 0;
     brokerFailure = false;
+    brokerDropReply = false;brokerRecoveryQueries=[];brokerReceipt=null;brokerReceiptHash=undefined;brokerRecoveryDelayMs=0;
     broker = http.createServer((request, response) => {
       if (request.url === "/v1/health") {
         const body = JSON.stringify({
@@ -276,6 +283,11 @@ describe("Family federation routes", () => {
       const chunks: Buffer[] = [];
       request.on("data", (chunk: Buffer) => chunks.push(chunk));
       request.on("end", () => {
+        if(request.url === "/v1/invocations/recover") {
+          const query=JSON.parse(Buffer.concat(chunks).toString("utf8"));brokerRecoveryQueries.push(query);
+          const original=brokerRequests[0];const matched=brokerReceipt&&query.requestSha256===brokerReceiptHash&&original&&["actorContextRef","product","agentRef","localSessionRef","invocationRef","correlationRef"].every(key=>query[key]===original[key as keyof typeof original]);
+          setTimeout(()=>{if(!matched){response.writeHead(204);response.end();return;}response.writeHead(200,{"content-type":"application/json"});response.end(JSON.stringify(brokerReceipt));},brokerRecoveryDelayMs);return;
+        }
         brokerCalls += 1;
         if (brokerFailure) {
           const body = JSON.stringify({ error: PRIVATE_BROKER_ERROR });
@@ -299,6 +311,7 @@ describe("Family federation routes", () => {
           externalSessionRef: body.externalSessionRef ??
             `external-session:hermes-${profile}-session-${brokerCalls}`
         });
+        if(brokerDropReply){brokerReceiptHash=String(request.headers['x-broker-durable-request-sha256']??'');brokerReceipt=JSON.parse(result);response.destroy();return;}
         setTimeout(() => {
           response.writeHead(200, {
             "content-type": "application/json",
@@ -680,6 +693,93 @@ describe("Family federation routes", () => {
     }
   });
 
+  it("recovers durable-v1 output with a refreshed live context without a second Broker call", async () => {
+    const contextRef = await actorRef("canvas", admin);
+    const payload = invocation({invocationRef: "invocation:durable-recovery", correlationRef: "correlation:durable-recovery",
+      actorContextRef: contextRef, localSessionRef: "local-session:durable-recovery", resultPersistence: "durable-v1"});
+    expect((await app.inject({method: "POST", url: "/api/v1/federation/invocations",
+      headers: serviceHeaders(CANVAS_TOKEN), payload})).statusCode).toBe(200);
+    const calls = brokerCalls;
+    now = new Date(now.getTime() + 61_000);
+    const fresh = await actorRef("canvas", admin);
+    expect(fresh).not.toBe(contextRef);
+    const headers = {...actorHeaders(CANVAS_TOKEN, fresh), "x-family-ai-agent-ref": payload.agentRef,
+      "x-family-ai-local-session-ref": payload.localSessionRef};
+    const status = await app.inject({method: "GET", url: `/api/v1/federation/invocations/${payload.invocationRef}`, headers});
+    expect(status.json().outputAvailable).toBe(true);
+    const result = await app.inject({method: "GET", url: `/api/v1/federation/invocations/${payload.invocationRef}/result`, headers});
+    expect(result.statusCode).toBe(200);
+    expect(result.json().result.output).toBe(PRIVATE_OUTPUT);
+    expect(result.json().scope.actorContextRef).toBe(fresh);
+    const foreign = await app.inject({method: "GET", url: `/api/v1/federation/invocations/${payload.invocationRef}/result`,
+      headers: {...headers, "x-family-ai-local-session-ref": "local-session:foreign"}});
+    expect(foreign.statusCode).toBe(404);
+    for (const [table, key, value, inactive] of [
+      ["assistant_assignments", "agent_ref", payload.agentRef, "ended"],
+      ["family_memberships", "person_ref", ownerPersonRef, "inactive"],
+      ["managed_devices", "device_ref", (db.prepare("SELECT device_ref FROM entry_bindings WHERE entry_binding_ref = (SELECT entry_binding_ref FROM entry_sessions WHERE entry_session_ref = ?)").get(admin.entrySessionRef) as {device_ref: string}).device_ref, "revoked"]
+    ]) {
+      db.prepare(`UPDATE ${table} SET status = ? WHERE ${key} = ?`).run(inactive, value);
+      const denied = await app.inject({method: "GET", url: `/api/v1/federation/invocations/${payload.invocationRef}/result`, headers});
+      expect(denied.statusCode).toBeGreaterThanOrEqual(400);
+      expect(denied.body).not.toContain(PRIVATE_OUTPUT);
+      db.prepare(`UPDATE ${table} SET status = 'active' WHERE ${key} = ?`).run(value);
+    }
+    new FederationRepository(db, {now: () => now}).revokeService("service:canvas");
+    expect((await app.inject({method: "GET", url: `/api/v1/federation/invocations/${payload.invocationRef}/result`, headers})).statusCode).toBe(401);
+    expect(brokerCalls).toBe(calls);
+  });
+
+  const recoveryHeaders=(contextRef:string,payload:AgentInvocationRequestV1)=>({...actorHeaders(CANVAS_TOKEN,contextRef),"x-family-ai-agent-ref":payload.agentRef,"x-family-ai-local-session-ref":payload.localSessionRef});
+  const leaveUncertain=async(suffix:string)=>{
+    brokerDropReply=true;const contextRef=await actorRef("canvas",admin);
+    const payload=invocation({invocationRef:`invocation:receipt-${suffix}`,correlationRef:`correlation:receipt-${suffix}`,actorContextRef:contextRef,localSessionRef:`local-session:receipt-${suffix}`,resultPersistence:"durable-v1"});
+    const posted=await app.inject({method:"POST",url:"/api/v1/federation/invocations",headers:serviceHeaders(CANVAS_TOKEN),payload});
+    expect(posted.statusCode).toBeGreaterThanOrEqual(400);expect(posted.body).not.toContain(PRIVATE_OUTPUT);
+    expect(new FederationRepository(db,{now:()=>now}).getInvocationAudit(payload.invocationRef)?.status).toBe("accepted");
+    expect(brokerReceiptHash).toBe(new FederationRepository(db,{now:()=>now}).getInvocationAudit(payload.invocationRef)?.requestSha256);
+    return payload;
+  };
+  it("seals the original durable receipt after Gateway restart using GET only and concurrent polls",async()=>{
+    const payload=await leaveUncertain("restart");await app.close();app=await buildGatewayApp({databaseOpenRequest:{intent:"test-create-or-existing",simulate:"gateway-existing"},databasePath,deviceToken:DEVICE_TOKEN,mode:"test",configuredAgentRuntimes:agents,providerRouter,authoritativeAgentRuntimeCatalog:true,federationServices:[{serviceRef:"service:canvas",product:"canvas",token:CANVAS_TOKEN},{serviceRef:"service:me",product:"me",token:ME_TOKEN}],now:()=>now});
+    const fresh=await actorRef("canvas",admin),headers=recoveryHeaders(fresh,payload);brokerRecoveryDelayMs=20;
+    const results=await Promise.all([1,2].map(()=>app.inject({method:"GET",url:`/api/v1/federation/invocations/${payload.invocationRef}`,headers})));
+    for(const result of results){expect(result.statusCode).toBe(200);expect(result.json()).toMatchObject({status:"succeeded",invocationRef:payload.invocationRef,correlationRef:payload.correlationRef,outputAvailable:true});}
+    const read=await app.inject({method:"GET",url:`/api/v1/federation/invocations/${payload.invocationRef}/result`,headers});expect(read.statusCode).toBe(200);expect(read.json().result).toEqual(brokerReceipt);expect(read.json().scope.actorContextRef).toBe(fresh);expect(brokerCalls).toBe(1);
+  });
+  it("keeps a missing receipt unknown and never redispatches an accepted original",async()=>{
+    const payload=await leaveUncertain("missing");brokerReceipt=null;const headers=recoveryHeaders(await actorRef("canvas",admin),payload);
+    const status=await app.inject({method:"GET",url:`/api/v1/federation/invocations/${payload.invocationRef}`,headers});expect(status.json().status).toBe("accepted");
+    const read=await app.inject({method:"GET",url:`/api/v1/federation/invocations/${payload.invocationRef}/result`,headers});expect(read.statusCode).toBe(404);expect(read.body).not.toContain(PRIVATE_OUTPUT);expect(brokerCalls).toBe(1);
+  });
+  it("does not seal a recovered result after authorization changes while the read is in flight",async()=>{
+    const payload=await leaveUncertain("revoked");brokerRecoveryDelayMs=100;const headers=recoveryHeaders(await actorRef("canvas",admin),payload);
+    const pending=app.inject({method:"GET",url:`/api/v1/federation/invocations/${payload.invocationRef}`,headers});await expect.poll(()=>brokerRecoveryQueries.length).toBe(1);
+    db.prepare("UPDATE assistant_assignments SET status='ended' WHERE agent_ref=?").run(payload.agentRef);
+    const result=await pending;expect(result.statusCode).toBeGreaterThanOrEqual(400);expect(result.body).not.toContain(PRIVATE_OUTPUT);expect(new FederationRepository(db,{now:()=>now}).getInvocationAudit(payload.invocationRef)?.status).toBe("accepted");expect(brokerCalls).toBe(1);
+  });
+  it("rejects mismatched recovery correlation and denies foreign scope before querying Broker",async()=>{
+    const payload=await leaveUncertain("mismatch");const headers=recoveryHeaders(await actorRef("canvas",admin),payload);
+    const foreign=await app.inject({method:"GET",url:`/api/v1/federation/invocations/${payload.invocationRef}`,headers:{...headers,"x-family-ai-local-session-ref":"local-session:foreign"}});expect(foreign.statusCode).toBe(404);expect(brokerRecoveryQueries).toHaveLength(0);
+    brokerReceipt={...brokerReceipt,correlationRef:"correlation:wrong"};const read=await app.inject({method:"GET",url:`/api/v1/federation/invocations/${payload.invocationRef}`,headers});expect(read.json().status).toBe("accepted");expect(read.body).not.toContain(PRIVATE_OUTPUT);expect(brokerCalls).toBe(1);
+  });
+
+  it("stores completed output but denies delivery after Agent assignment ends during a Broker call", async () => {
+    const contextRef = await actorRef("canvas", admin);
+    brokerDelayMs = 400;
+    const payload = invocation({invocationRef: "invocation:durable-revoked-inflight", correlationRef: "correlation:durable-revoked-inflight",
+      actorContextRef: contextRef, localSessionRef: "local-session:durable-revoked-inflight", resultPersistence: "durable-v1"});
+    const pending = app.inject({method: "POST", url: "/api/v1/federation/invocations", headers: serviceHeaders(CANVAS_TOKEN), payload});
+    await expect.poll(() => brokerCalls).toBe(1);
+    db.prepare("UPDATE assistant_assignments SET status = 'ended' WHERE agent_ref = ?").run(payload.agentRef);
+    const denied = await pending;
+    expect(denied.statusCode).toBeGreaterThanOrEqual(400);
+    expect(denied.body).not.toContain(PRIVATE_OUTPUT);
+    const internal = new FederationRepository(db, {now: () => now});
+    expect(internal.getInvocationAudit(payload.invocationRef)?.status).toBe("succeeded");
+    expect(brokerCalls).toBe(1);
+  });
+
   it("preserves prompt spaces through Broker and conflicts on trimmed same-ref drift", async () => {
     const contextRef = await actorRef("canvas", admin);
     const payload = invocation({
@@ -756,6 +856,56 @@ describe("Family federation routes", () => {
       });
       expect(denied.statusCode).toBeGreaterThanOrEqual(400);
     }
+  });
+
+  it("binds text checkpoints to stable owners across context refresh and denies another person with the same local session",async()=>{
+    const ownerContext=await actorRef("canvas",admin), memberContext=await actorRef("canvas",member);
+    const owner=invocation({actorContextRef:ownerContext,agentRef:"agent:hermes-nsy",localSessionRef:"local-session:shared-name",invocationRef:"invocation:owner-checkpoint"});
+    const ownerResponse=await app.inject({method:"POST",url:"/api/v1/federation/invocations",headers:serviceHeaders(CANVAS_TOKEN),payload:owner});expect(ownerResponse.statusCode).toBe(200);expect(ownerResponse.json().scope.actorContextRef).toBe(ownerContext);
+    const other={...owner,actorContextRef:memberContext,invocationRef:"invocation:member-checkpoint",correlationRef:"correlation:member-checkpoint"};
+    const otherResponse=await app.inject({method:"POST",url:"/api/v1/federation/invocations",headers:serviceHeaders(CANVAS_TOKEN),payload:other});expect(otherResponse.statusCode).toBe(200);
+    expect(brokerRequests[0]!.actorContextRef).not.toBe(ownerContext);expect(brokerRequests[1]!.actorContextRef).not.toBe(brokerRequests[0]!.actorContextRef);
+    const ownerScope=brokerRequests[0]!.actorContextRef;
+    const old=ownerResponse.json().result.externalSessionRef as string, otherExternal=otherResponse.json().result.externalSessionRef as string;
+    const adapter=providerRouter.resolve("provider-profile:broker-nsy") as BrokerProviderAdapter;
+    const digest="a".repeat(64),checkpointRef="checkpoint:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const controlSpy=vi.spyOn(adapter,"controlSession").mockImplementation(async(operation,request)=>{
+      if(request.actorContextRef!==ownerScope)throw new BrokerSessionControlError("CHECKPOINT_SCOPE_MISMATCH");
+      const base={protocolVersion:1 as const,format:"direct-text-v1" as const,externalSessionRef:operation==="restore"?"external-session:hermes-nsy-direct-restored-tests":old,historySha256:digest,messageCount:2};
+      return operation==="describe"?{...base,supported:true}:{...base,checkpointRef,state:operation==="checkpoint"?"hibernated":"restored"};
+    });
+    const headers=(context:string)=>({...actorHeaders(CANVAS_TOKEN,context),"x-family-ai-agent-ref":owner.agentRef,"x-family-ai-local-session-ref":owner.localSessionRef});
+    const saved=await app.inject({method:"POST",url:"/api/v1/federation/sessions/checkpoint",headers:headers(ownerContext),payload:{externalSessionRef:old,historySha256:digest}});expect(saved.statusCode).toBe(200);
+    const foreign=await app.inject({method:"POST",url:"/api/v1/federation/sessions/restore",headers:headers(memberContext),payload:{externalSessionRef:otherExternal,checkpointRef,historySha256:digest}});expect(foreign.statusCode).toBe(409);expect(foreign.body).toContain("CHECKPOINT_SCOPE_MISMATCH");
+    now=new Date(now.getTime()+61000);const fresh=await actorRef("canvas",admin);expect(fresh).not.toBe(ownerContext);
+    const restore={method:"POST" as const,url:"/api/v1/federation/sessions/restore",headers:headers(fresh),payload:{externalSessionRef:old,checkpointRef,historySha256:digest}};
+    const restored=await app.inject(restore);expect(restored.statusCode).toBe(200);expect((await app.inject(restore)).json()).toEqual(restored.json());
+    expect(controlSpy.mock.calls.at(-1)![1].actorContextRef).toBe(ownerScope);
+    const calls=controlSpy.mock.calls.length;new FederationRepository(db,{now:()=>now}).revokeService("service:canvas");expect((await app.inject(restore)).statusCode).toBe(401);expect(controlSpy.mock.calls.length).toBe(calls);
+  });
+
+  it("cancels an authorized running invocation and persists its terminal audit before responding", async () => {
+    const contextRef = await actorRef("canvas",admin);
+    const payload = invocation({actorContextRef:contextRef,invocationRef:"invocation:cancel-control"});
+    const adapter = providerRouter.resolve("provider-profile:broker-zzh") as BrokerProviderAdapter;
+    let finish!: (value: Awaited<ReturnType<BrokerProviderAdapter["invokeFederated"]>>) => void;
+    const terminal = {protocolVersion:1 as const,invocationRef:payload.invocationRef,correlationRef:payload.correlationRef,status:"cancelled" as const,output:"个人助理请求已取消。",externalSessionRef:"external-session:hermes-zzh-session-cancel",completedAt:NOW};
+    const invokeSpy = vi.spyOn(adapter,"invokeFederated").mockImplementation(()=>new Promise(resolve=>{finish=resolve;}));
+    const cancelSpy = vi.spyOn(adapter,"cancelFederated").mockImplementation(async ()=>{finish(terminal);return terminal;});
+    const pending = app.inject({method:"POST",url:"/api/v1/federation/invocations",headers:serviceHeaders(CANVAS_TOKEN),payload});
+    await expect.poll(()=>invokeSpy.mock.calls.length).toBe(1);
+    const headers = {...actorHeaders(CANVAS_TOKEN,contextRef),"x-family-ai-agent-ref":payload.agentRef,"x-family-ai-local-session-ref":payload.localSessionRef};
+    const path = `/api/v1/federation/invocations/${payload.invocationRef}/cancel`;
+    const denied = await app.inject({method:"POST",url:path,headers:{...headers,"x-family-ai-local-session-ref":"local-session:wrong"}});
+    expect(denied.statusCode).toBe(404);
+    expect(cancelSpy).not.toHaveBeenCalled();
+    const cancelled = await app.inject({method:"POST",url:path,headers});
+    expect(cancelled.statusCode).toBe(200);
+    expect(cancelled.json()).toMatchObject({status:"failed",errorCode:"AGENT_INVOCATION_CANCELLED"});
+    expect((await pending).statusCode).toBe(200);
+    expect((await app.inject({method:"POST",url:path,headers})).json()).toEqual(cancelled.json());
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    invokeSpy.mockRestore(); cancelSpy.mockRestore();
   });
 
   it("returns full-scope accepted succeeded and failed recovery without output", async () => {

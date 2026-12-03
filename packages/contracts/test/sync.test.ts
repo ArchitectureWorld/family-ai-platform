@@ -23,6 +23,7 @@ const knownFiles = [
   "work-created.json",
   "thread-message-created.json",
   "chat-work-created.json",
+  "personal-chat-work-created.json",
   "work-progress-updated.json",
   "provider-turn-failed.json",
   "provider-turn-succeeded.json"
@@ -49,7 +50,8 @@ const forbiddenFixtureFragments = [
 
 describe("Event Sync v1 events", () => {
   it("accepts all canonical known events", () => {
-    expect(KNOWN_SYNC_EVENT_TYPES).toHaveLength(7);
+    expect(KNOWN_SYNC_EVENT_TYPES).toHaveLength(8);
+    expect(knownFiles.map(name => (fixture(name) as {eventType:string}).eventType).sort()).toEqual([...KNOWN_SYNC_EVENT_TYPES].sort());
     for (const name of knownFiles) {
       const value = fixture(name);
       expect(knownSyncEventSchema.parse(value)).toEqual(value);
@@ -97,6 +99,24 @@ describe("Event Sync v1 events", () => {
         sourceMessageRefs: ["message:alice-0001", "message:alice-0001"]
       }
     }).success).toBe(false);
+  });
+
+  it("keeps native and Home conversion payloads distinct and rejects native opaque fallback", () => {
+    const native=fixture("personal-chat-work-created.json") as {payload:Record<string,unknown>};
+    const home=fixture("chat-work-created.json") as {payload:Record<string,unknown>};
+    const invalid=[
+      {...native,payload:home.payload},
+      {...home,payload:native.payload},
+      {...native,payload:{...native.payload,homeChatStreamRef:"home-chat:forged"}},
+      {...native,payload:{...native.payload,chatRef:"home-chat:wrong-kind"}},
+      {...native,aggregateRef:"chat-work-conversion:wrong"},
+      {...native,payload:{...native.payload,sourceMessageRefs:["message:alice-0001","message:alice-0001"]}}
+    ];
+    for(const event of invalid) {
+      expect(knownSyncEventSchema.safeParse(event).success).toBe(false);
+      expect(opaqueSyncEventSchema.safeParse(event).success).toBe(false);
+      expect(syncEventSchema.safeParse(event).success).toBe(false);
+    }
   });
 
   it("rejects unknown top-level fields and non-JSON opaque payloads", () => {

@@ -24,6 +24,7 @@ class Element extends EventTarget {
   append(...nodes: Element[]) { this.children.push(...nodes); }
   replaceChildren(...nodes: Element[]) { this.children = nodes; this.ownText = ""; }
   querySelector() { return null; }
+  querySelectorAll() { return []; }
 }
 const flush = async () => { for (let i = 0; i < 25; i++) await Promise.resolve(); };
 let mountedDirectory = "";
@@ -32,13 +33,13 @@ afterEach(() => {
   if (mountedDirectory) rmSync(mountedDirectory, { recursive: true, force: true });
 });
 
-it("switching away from Devices and leaving management destroys polling and discards pending data", async () => {
+it("overview starts device monitoring; entering workspace and leaving management destroy polling and pending data", async () => {
   vi.useFakeTimers();
   const selectors = new Map<string, Element>();
   const states = ["initializing", "management", "recovery-required", "create-family"].map(state => {
     const node = new Element(); node.dataset.state = state; return node;
   });
-  const buttons = ["members", "workspace", "devices"].map(adminPage => {
+  const buttons = ["members", "workspace"].map(adminPage => {
     const node = new Element(); node.dataset.adminPage = adminPage; return node;
   });
   const documentRef = {
@@ -51,15 +52,16 @@ it("switching away from Devices and leaving management destroys polling and disc
   };
   const windowRef = Object.assign(new EventTarget(), {
     location: { hash: "", search: "" }, history: { replaceState() {} },
-    sessionStorage: { removeItem() {} }
+    sessionStorage: { removeItem() {} }, setInterval, clearInterval
   });
   vi.stubGlobal("document", documentRef); vi.stubGlobal("window", windowRef);
   const resolves: Array<(value: unknown) => void> = [];
   const speakers = vi.fn(() => new Promise(resolve => { resolves.push(resolve); }));
   fixture.api = {
     adminWebMode: async () => ({ mode: "production" }),
+    account: async () => ({configured: true, loginId: "synthetic-admin"}),
     context: async () => ({ family: { displayName: "测试家庭" }, person: { displayName: "管理员" } }),
-    members: async () => ({ members: [] }), speakers
+    members: async () => ({ members: [] }), agents: async () => ({ agents: [] }), speakers
   };
   // Mirror adminWeb's HTTP asset mapping: qr.js is served from public/, while
   // all other imports are served from admin-public/. Only specifiers change.
@@ -73,19 +75,21 @@ it("switching away from Devices and leaving management destroys polling and disc
   writeFileSync(entry, source);
   const { showAdminState } = await import(pathToFileURL(entry).href);
   await flush();
-  buttons[2]!.dispatchEvent(new Event("click"));
   expect(speakers).toHaveBeenCalledOnce();
   const root = selectors.get("#admin-devices-page")!;
   expect(root.hidden).toBe(false);
-  buttons[0]!.dispatchEvent(new Event("click"));
+  buttons[1]!.dispatchEvent(new Event("click"));
   expect(root.hidden).toBe(true);
   expect(root.textContent).toBe("");
-  expect(vi.getTimerCount()).toBe(0);
   resolves[0]!({ protocolVersion: 1, sourceState: "not_configured", sampledAt: null, speakers: [] });
   await flush();
   expect(root.textContent).toBe("");
-  buttons[2]!.dispatchEvent(new Event("click"));
+  // Workspace owns its own polling timer; device polling must stay stopped.
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(speakers).toHaveBeenCalledOnce();
+  buttons[0]!.dispatchEvent(new Event("click"));
   expect(speakers).toHaveBeenCalledTimes(2);
+  expect(root.hidden).toBe(false);
   showAdminState("recovery-required");
   resolves[1]!({ protocolVersion: 1, sourceState: "not_configured", sampledAt: null, speakers: [] });
   await flush();

@@ -839,6 +839,32 @@ describe("FederationRepository", () => {
     })).toThrow("FEDERATION_SESSION_UNBOUND");
   });
 
+  it("persists opt-in results atomically and isolates reads without upgrading old invocations", () => {
+    ensureActorService("canvas");
+    const actor = repository.issueActorContext({service: CANVAS_SERVICE, entrySessionRef, lifetimeSeconds: 60});
+    const scope = {serviceRef: CANVAS_SERVICE.serviceRef, product: "canvas" as const, familyRef, personRef,
+      agentRef: "agent:personal-assistant", localSessionRef: "local-session:durable-result"};
+    const input = {...scope, actorContextRef: actor.contextRef, invocationRef: "invocation:durable-result",
+      correlationRef: "correlation:durable-result", requestSha256: "a".repeat(64), timeoutMs: 2000,
+      resultPersistence: "durable-v1" as const};
+    repository.claimInvocation(input);
+    expect(() => repository.finalizeInvocationSuccess({invocationRef: input.invocationRef,
+      externalSessionRef: "external-session:durable-result"})).toThrow("FEDERATION_RESULT_REQUIRED");
+    expect(repository.getInvocationAudit(input.invocationRef)?.status).toBe("accepted");
+    repository.finalizeInvocationSuccess({invocationRef: input.invocationRef,
+      externalSessionRef: "external-session:durable-result", result: {protocolVersion: 1,
+        invocationRef: input.invocationRef, correlationRef: input.correlationRef, status: "succeeded",
+        output: "保留完整回答", externalSessionRef: "external-session:durable-result", completedAt: now.toISOString()}});
+    expect(repository.getScopedInvocationResult({...scope, invocationRef: input.invocationRef})?.output).toBe("保留完整回答");
+    expect(repository.getScopedInvocationResult({...scope, personRef: "person:another", invocationRef: input.invocationRef})).toBeNull();
+    expect(repository.getScopedInvocationResult({...scope, localSessionRef: "local-session:another", invocationRef: input.invocationRef})).toBeNull();
+    db.close();
+    db = openGatewayDatabase(databasePath, {intent: "test-create-or-existing", simulate: "migrate-create-or-existing"});
+    repository = new FederationRepository(db, {now: () => now});
+    expect(repository.getScopedInvocationResult({...scope, invocationRef: input.invocationRef})?.output).toBe("保留完整回答");
+    expect(repository.claimInvocation(input).kind).toBe("succeeded");
+  });
+
   it("acquires one full-scope invocation and returns same-ref state without a second claim", () => {
     repository.provisionService({
       serviceRef: "service:canvas",

@@ -28,6 +28,7 @@ COPY --chown=node:node package.json package-lock.json tsconfig.base.json SECURIT
 COPY --chown=node:node packages/contracts/package.json packages/contracts/package.json
 COPY --chown=node:node packages/provider-adapter-sdk/package.json packages/provider-adapter-sdk/package.json
 COPY --chown=node:node apps/gateway/package.json apps/gateway/package.json
+COPY --chown=node:node apps/agent-broker/package.json apps/agent-broker/package.json
 
 RUN npm ci
 
@@ -86,7 +87,7 @@ FROM --platform=linux/amd64 node:22.16.0-bookworm-slim@sha256:1471ea646673136b83
 
 ARG SOURCE_COMMIT=local-unverified
 ARG CLIENT_DATABASE_VERSION=2
-ARG SCHEMA_HEAD=15
+ARG SCHEMA_HEAD=21
 ARG RELEASE_CAPABILITY_RECEIPT_SHA256=local-unverified
 ARG RELEASE_BUILD_INPUTS_SHA256=local-unverified
 ARG BUILD_INPUT_TREE_HASH=local-unverified
@@ -131,6 +132,7 @@ COPY --from=build --chown=node:node /app/packages/contracts/dist /app/node_modul
 COPY --from=build --chown=node:node /app/packages/provider-adapter-sdk/package.json /app/node_modules/@family-ai/provider-adapter-sdk/package.json
 COPY --from=build --chown=node:node /app/packages/provider-adapter-sdk/dist /app/node_modules/@family-ai/provider-adapter-sdk/dist
 COPY --from=build --chown=node:node /app/apps/gateway/package.json /app/apps/gateway/package.json
+COPY --from=build --chown=node:node /app/scripts/admin-production-activate.mjs /app/scripts/admin-production-recovery.mjs /app/scripts/
 COPY --from=build --chown=node:node /app/apps/gateway/dist /app/apps/gateway/dist
 COPY --from=build --chown=node:node /app/apps/gateway/runtime /app/apps/gateway/runtime
 COPY --from=build --chown=node:node /app/apps/gateway/member-public /app/apps/gateway/member-public

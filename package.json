@@ -18,8 +18,8 @@
     "build:gateway": "npm run build:adapter-sdk && npm run build -w @family-ai/gateway",
     "build": "npm run build:gateway && npm run build:agent-broker",
     "test:workspaces": "npm run build:adapter-sdk && npm run test --workspaces --if-present",
-    "test:scripts": "node --test scripts/report-current-runtime.test.mjs scripts/check-database-open-intents.test.mjs scripts/check-gateway-database-lock-entrypoints.test.mjs scripts/gateway-container-timeout-contract.test.mjs && node scripts/check-database-open-intents.mjs && node scripts/check-gateway-database-lock-entrypoints.mjs && bash scripts/test-static-check-secret-pattern.sh && bash scripts/static-check.sh",
-    "test": "npm run test:workspaces && npm run test:scripts",
+    "test:scripts": "PYTHONDONTWRITEBYTECODE=1 python3 scripts/provider-costs.test.py && PYTHONDONTWRITEBYTECODE=1 python3 scripts/runtime_locked_consumer.test.py && PYTHONDONTWRITEBYTECODE=1 python3 scripts/runtime_admin_barrier.test.py && PYTHONDONTWRITEBYTECODE=1 python3 scripts/runtime_anchored_admin_barrier.test.py && PYTHONDONTWRITEBYTECODE=1 python3 scripts/runtime_admin_barrier_consumers.test.py && PYTHONDONTWRITEBYTECODE=1 python3 scripts/runtime_admin_restore.test.py && PYTHONDONTWRITEBYTECODE=1 python3 scripts/runtime_admin_restore_integration.test.py && node --test scripts/runtime-nginx-route-observation.test.mjs scripts/runtime-consumer-lock.test.mjs scripts/runtime-stop-network-observation.test.mjs scripts/release-readonly-policy.test.mjs scripts/runtime-stop-lease.test.mjs scripts/release-controller-model.test.mjs scripts/release-controller-store.test.mjs scripts/release-safety-manifest.test.mjs scripts/report-current-runtime.test.mjs scripts/check-database-open-intents.test.mjs scripts/check-gateway-database-lock-entrypoints.test.mjs scripts/gateway-container-timeout-contract.test.mjs && node scripts/check-database-open-intents.mjs && node scripts/check-gateway-database-lock-entrypoints.mjs && bash scripts/test-static-check-secret-pattern.sh && bash scripts/static-check.sh",
+    "test": "npm run test:workspaces && npm run test:scripts && npm run test:dsh-proxy",
     "typecheck": "npm run build:adapter-sdk && npm run typecheck --workspaces --if-present",
     "check": "npm run test && npm run typecheck && npm run build && npm run test:federation-bootstrap-runtime && npm run test:gateway-wal-recovery-runtime",
     "test:federation-bootstrap-runtime": "node --test scripts/federation-bootstrap-runtime.test.mjs",
@@ -29,10 +29,14 @@
     "recover:gateway-database:dev": "npm run build:gateway && python3 apps/gateway/runtime/gateway_lock_exec.py --database-from-env GATEWAY_DATABASE_PATH -- node apps/gateway/dist/recoverGatewayDatabase.js",
     "provision:federation-service": "python3 apps/gateway/runtime/gateway_lock_exec.py --database-from-env GATEWAY_DATABASE_PATH -- node apps/gateway/dist/provisionFederationService.js",
     "provision:federation-service:dev": "npm run build:gateway && python3 apps/gateway/runtime/gateway_lock_exec.py --database-from-env GATEWAY_DATABASE_PATH -- node apps/gateway/dist/provisionFederationService.js",
-    "start": "npm run start -w @family-ai/gateway"
+    "start": "npm run start -w @family-ai/gateway",
+    "provision:dsh-member": "python3 apps/gateway/runtime/gateway_lock_exec.py --database-from-env GATEWAY_DATABASE_PATH -- node apps/gateway/dist/provisionDshMemberCli.js",
+    "provision:dsh-member:dev": "npm run build:gateway && python3 apps/gateway/runtime/gateway_lock_exec.py --database-from-env GATEWAY_DATABASE_PATH -- node apps/gateway/dist/provisionDshMemberCli.js",
+    "test:dsh-proxy": "node --test --test-concurrency=1 apps/dsh-proxy/*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
+    "@types/ws": "8.18.1",
     "tsx": "^4.23.0",
     "typescript": "^6.0.3",
     "vitest": "^4.1.10"

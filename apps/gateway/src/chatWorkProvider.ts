@@ -45,6 +45,7 @@ export interface AgentProviderTurnFacts {
   stalePending: number;
   latestFailedAt: string | null;
   latestSucceededAt: string | null;
+  latestFailureCode?: string | null;
 }
 
 interface ActiveAssignment {
@@ -171,17 +172,22 @@ export class ChatWorkProviderRepository {
         ? personRefOrContext
         : personRefOrContext.personRef;
       const thread = this.db.prepare(
-        `SELECT person_ref, family_ref, agent_ref, entry_audience FROM interaction_threads
+        `SELECT person_ref, family_ref, agent_ref, entry_audience, thread_kind FROM interaction_threads
          WHERE thread_ref = ? AND person_ref = ?`
       ).get(threadRef, personRef) as
         | {
             person_ref: string;
+            thread_kind: string;
             family_ref: string | null;
             agent_ref: string;
             entry_audience: "personal" | "family_admin";
           }
         | undefined;
       if (!thread) throw threadNotFound();
+      if(thread.thread_kind === "personal_chat") {
+        const native=this.db.prepare(`SELECT 1 FROM personal_chat_conversations WHERE thread_ref=? AND person_ref=? AND agent_ref=? AND entry_audience='personal' AND thread_kind='personal_chat'`).get(threadRef,personRef,thread.agent_ref);
+        if(!native || thread.entry_audience!=="personal" || thread.family_ref!==null) throw threadNotFound();
+      }
       if (typeof personRefOrContext !== "string") {
         if (
           thread.family_ref !== personRefOrContext.familyRef ||
@@ -297,7 +303,18 @@ export class ChatWorkProviderRepository {
        FROM thread_provider_turns
        WHERE agent_ref = ?`
     ).get(staleBefore, agentRef) as Record<string, unknown>;
+    let latestFailureCode: string | null = null;
+    if (row.latest_failed_at !== null) {
+      const failure = this.db.prepare(
+        "SELECT error_json FROM thread_provider_turns WHERE agent_ref = ? AND status = 'failed' AND completed_at = ? ORDER BY user_message_ref LIMIT 1"
+      ).get(agentRef, row.latest_failed_at as string) as { error_json: string } | undefined;
+      try {
+        const parsed: unknown = JSON.parse(failure?.error_json ?? "null");
+        if (parsed && typeof parsed === "object" && "code" in parsed && typeof parsed.code === "string") latestFailureCode = parsed.code;
+      } catch { /* Private malformed diagnostics never leave the repository. */ }
+    }
     return {
+      latestFailureCode,
       pending: Number(row.pending ?? 0),
       stalePending: Number(row.stale_pending ?? 0),
       latestFailedAt: row.latest_failed_at === null

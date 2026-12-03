@@ -23,24 +23,10 @@ import {
   verifySidecar
 } from "./runtime-release-lib.mjs";
 
-const PREFIX = "RUNTIME_SNAPSHOT_FAILED";
+import { requireConsumerLock, requireAdminObservation } from "./runtime-consumer-lock.mjs";
+import { checkStopped } from "./runtime-stop-live.mjs";
 
-function checkStopped(evidence, checkAdmissionTtl = false) {
-  if (checkAdmissionTtl && Date.parse(evidence.expiresAt) < Date.now()) throw new Error("STOP_EVIDENCE_EXPIRED");
-  if (evidence.controller.kind === "docker-compose") {
-    const raw = execFileSync("docker", ["inspect", evidence.controller.containerId], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-    const container = JSON.parse(raw)[0];
-    if (container.State?.Running || container.State?.Restarting || container.Id !== evidence.controller.containerId || container.Image !== evidence.controller.imageId) throw new Error("STOP_LEASE_LOST");
-  } else {
-    const args = evidence.controller.kind === "systemd-user" ? ["--user"] : [];
-    if (spawnSync("systemctl", [...args, "is-active", "--quiet", evidence.controller.unit]).status === 0) throw new Error("STOP_LEASE_LOST");
-  }
-  if (evidence.expectedBind !== "none") {
-    const port = evidence.expectedBind.split(":").at(-1);
-    const result = spawnSync("ss", ["-H", "-ltn", `sport = :${port}`], { encoding: "utf8" });
-    if (result.status !== 0 || result.stdout.trim()) throw new Error("STOP_LISTENER_REAPPEARED");
-  }
-}
+const PREFIX = "RUNTIME_SNAPSHOT_FAILED";
 
 function copyFileRecord(source, destination, snapshotRoot) {
   const parent = dirname(destination);
@@ -55,6 +41,10 @@ async function main() {
     command: "create",
     required: ["--scope", "--phase", "--release-id", "--preflight", "--expected-preflight-sha256", "--stop-evidence", "--runtime-root", "--output-root", "--backup-tool-manifest", "--expected-backup-tool-manifest-sha256"]
   });
+  if (args["--scope"] === "formal-production") throw new Error("FORMAL_WRITER_SCOPE_UNVERIFIED");
+  const lockedDatabase = join(args["--runtime-root"], "data", "gateway.sqlite");
+  const lock = requireConsumerLock("snapshot", "snapshot", [lockedDatabase]);
+  const admin = requireAdminObservation(args["--runtime-root"]);
   const releaseId = requireSafeId(args["--release-id"], "RELEASE_ID");
   const preflightPath = requireRegular0600(args["--preflight"], "PREFLIGHT");
   const preflightSha = verifySidecar(preflightPath, args["--expected-preflight-sha256"], "PREFLIGHT");
@@ -67,7 +57,7 @@ async function main() {
   const toolSha = verifySidecar(toolPath, args["--expected-backup-tool-manifest-sha256"], "TOOL_MANIFEST");
   const tool = readJson(toolPath, "TOOL_MANIFEST");
   const repository = dirname(dirname(fileURLToPath(import.meta.url)));
-  execFileSync("node", [join(repository, "scripts", "runtime-tool-manifest.mjs"), "verify", "--repository", repository, "--manifest", toolPath, "--expected-sha256", toolSha], { stdio: ["ignore", "ignore", "pipe"] });
+  execFileSync("node", [join(repository, "scripts", "runtime-tool-manifest.mjs"), "verify", "--repository", repository, "--manifest", toolPath, "--expected-sha256", toolSha], { stdio: admin ? admin.stdio(["ignore", "ignore", "pipe"]) : ["ignore", "ignore", "pipe"] });
   if (preflight.manifestKind !== "runtime-backup-preflight-v1" || tool.manifestKind !== "runtime-tool-manifest-v1") throw new Error("INPUT_KIND_INVALID");
   for (const [left, right, name] of [[preflight.scope, args["--scope"], "SCOPE"], [preflight.phase, args["--phase"], "PHASE"], [preflight.releaseId, releaseId, "RELEASE_ID"], [preflightSha, evidence.expectedPreflightSha256, "EVIDENCE_PREFLIGHT"]]) if (left !== right) throw new Error(`${name}_MISMATCH`);
   if (evidence.scope !== preflight.scope || evidence.phase !== preflight.phase || evidence.releaseId !== releaseId) throw new Error("STOP_EVIDENCE_AUTHORITY_MISMATCH");
@@ -76,14 +66,20 @@ async function main() {
   const outputRoot = requireAbsolute(args["--output-root"], "OUTPUT_ROOT", { type: "dir", mode: 0o700 });
   if (readdirSync(outputRoot).length !== 0) throw new Error("OUTPUT_ROOT_NOT_EMPTY");
   if (statSync(outputRoot).dev !== statSync(runtimeRoot).dev) throw new Error("OUTPUT_NOT_SAME_FILESYSTEM");
+  if (admin && preflight.capability?.snapshotFormat?.write !== 2) throw new Error("ADMIN_SNAPSHOT_FORMAT_UNSUPPORTED");
   checkStopped(evidence, true);
-  const database = new Database(preflight.runtime.databasePath);
+  if (preflight.runtime.databasePath !== lockedDatabase) throw new Error("LOCK_DATABASE_MISMATCH");
+  lock.validate();
+  admin?.validate();
+  const database = new Database(lockedDatabase, { fileMustExist: true });
   try {
     database.pragma("wal_checkpoint(TRUNCATE)");
     if (database.pragma("quick_check", { simple: true }) !== "ok" || database.pragma("foreign_key_check").length !== 0) throw new Error("SQLITE_VALIDATION_FAILED");
   } finally { database.close(); }
+  lock.validate();
+  admin?.validate();
   checkStopped(evidence);
-  const sourceInventory = inventoryTree(runtimeRoot);
+  const sourceInventory = admin ? admin.filtered(inventoryTree(runtimeRoot)) : inventoryTree(runtimeRoot);
   const staging = join(outputRoot, `.snapshot.${randomUUID()}.staging`);
   const final = join(outputRoot, "snapshot");
   if (existsSync(final)) throw new Error("SNAPSHOT_ALREADY_EXISTS");
@@ -92,18 +88,23 @@ async function main() {
   mkdirSync(payload, { mode: 0o700 });
   const runtimeDestination = join(payload, "runtime");
   copyInventory(runtimeRoot, runtimeDestination, sourceInventory);
+  lock.validate();
+  admin?.validate();
   checkStopped(evidence);
-  const sourceAfter = inventoryTree(runtimeRoot);
+  const sourceAfter = admin ? admin.filtered(inventoryTree(runtimeRoot)) : inventoryTree(runtimeRoot);
+  admin?.destinationAbsent(runtimeDestination);
   const copied = inventoryTree(runtimeDestination);
   if (inventoryDigest(sourceAfter) !== inventoryDigest(sourceInventory) || inventoryDigest(copied) !== inventoryDigest(sourceInventory)) throw new Error("RUNTIME_CHANGED_DURING_COPY");
   const imageDir = join(payload, "image");
   mkdirSync(imageDir, { mode: 0o700 });
   const imageArchive = join(imageDir, "gateway-image.tar");
-  execFileSync("docker", ["image", "save", "--output", imageArchive, preflight.sourceImage.id], { stdio: ["ignore", "ignore", "pipe"] });
+  execFileSync("docker", ["image", "save", "--output", imageArchive, preflight.sourceImage.id], { stdio: admin ? admin.stdio(["ignore", "ignore", "pipe"]) : ["ignore", "ignore", "pipe"] });
   chmodSync(imageArchive, 0o600);
+  lock.validate();
+  admin?.validate();
   checkStopped(evidence);
-  execFileSync("docker", ["image", "load", "--input", imageArchive], { stdio: ["ignore", "ignore", "pipe"] });
-  const inspectedId = execFileSync("docker", ["image", "inspect", "--format", "{{.Id}}", preflight.sourceImage.id], { encoding: "utf8" }).trim();
+  execFileSync("docker", ["image", "load", "--input", imageArchive], { stdio: admin ? admin.stdio(["ignore", "ignore", "pipe"]) : ["ignore", "ignore", "pipe"] });
+  const inspectedId = execFileSync("docker", ["image", "inspect", "--format", "{{.Id}}", preflight.sourceImage.id], { encoding: "utf8", ...(admin ? { stdio: admin.stdio() } : {}) }).trim();
   if (inspectedId !== preflight.sourceImage.id) throw new Error("IMAGE_ARCHIVE_ID_MISMATCH");
   const controllerDir = join(payload, "controller");
   mkdirSync(controllerDir, { mode: 0o700 });
@@ -136,7 +137,8 @@ async function main() {
     }
   }
   const manifest = {
-    manifestKind: "runtime-snapshot-v1",
+    manifestKind: admin ? "runtime-snapshot-v2" : "runtime-snapshot-v1",
+    ...(admin ? { adminBarrierExclusions: admin.proof } : {}),
     formatVersion: preflight.capability.snapshotFormat.write,
     createdAt: new Date().toISOString(),
     releaseId,
@@ -167,12 +169,17 @@ async function main() {
     verification: { capability: capabilityRecord, toolManifest: toolRecord },
     rollbackAssets: preflight.rollbackRequired ? { ...optionalRecords, rollback_guard_image_id: preflight.rollbackAssets.rollback_guard_image_id } : {}
   };
-  sealJson(join(staging, "manifest.json"), manifest);
+  lock.validate();
+  admin?.validate();
+  admin?.destinationAbsent(runtimeDestination);
+  const manifestSha = sealJson(join(staging, "manifest.json"), manifest);
   fsyncTree(staging);
   renameSync(staging, final);
   const parentFd = openSync(outputRoot, constants.O_RDONLY);
   try { fsyncSync(parentFd); } finally { closeSync(parentFd); }
-  process.stdout.write(`${final}\n`);
+  lock.validate();
+  admin?.validate();
+  process.stdout.write(admin ? `${JSON.stringify({ snapshotPath: final, manifestSha256: manifestSha, operationDigest: admin.proof.operationDigest })}\n` : `${final}\n`);
 }
 
 main().catch(error => die(PREFIX, error));

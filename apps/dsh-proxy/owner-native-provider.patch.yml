@@ -1,0 +1,15 @@
+# No credential values. Native gets only the dedicated local proxy token in memory.
+- id: llm-pi-ai
+  config:
+    providers:
+      owner-sensenova-proxy:
+        apiKeyEnv: OWNER_DSH_PROXY_TOKEN
+        api: openai-completions
+        baseURL: http://127.0.0.1:32590/v1
+        retryPolicy:
+          mode: normal
+          maxRetries: 0
+        models:
+          - id: sensenova-6.8-flash-lite
+            name: Owner SenseNova (text only; tools unsupported)
+            contextWindow: 32768

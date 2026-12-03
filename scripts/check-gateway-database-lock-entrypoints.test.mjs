@@ -1,3 +1,5 @@
+// Keep protected compiled CLI coverage in the existing suite without invalidating dependency-layer manifests.
+import "../apps/gateway/test/dshMemberProtectedCli.node-test.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -83,6 +85,7 @@ test("rejects every independent direct-node or missing-manifest launcher bypass"
       [".github/workflows/ci.yml", /docker build --platform linux\/amd64 --target build/u, "npm run check"],
       [".github/workflows/ci.yml", /--test-name-pattern='rootful sealed image' scripts\/gateway-wal-recovery-runtime\.test\.mjs/u, "--test-name-pattern='self-check' scripts/gateway-wal-recovery-runtime.test.mjs"],
       ["package.json", /python3 apps\/gateway\/runtime\/gateway_lock_exec\.py --database-from-env GATEWAY_DATABASE_PATH -- node apps\/gateway\/dist\/recoverGatewayDatabase\.js/u, "node apps/gateway/dist/recoverGatewayDatabase.js"],
+      ["package.json", /python3 apps\/gateway\/runtime\/gateway_lock_exec\.py --database-from-env GATEWAY_DATABASE_PATH -- node apps\/gateway\/dist\/provisionDshMemberCli\.js/u, "node apps/gateway/dist/provisionDshMemberCli.js"],
       ["apps/gateway/package.json", /python3 runtime\/gateway_lock_exec\.py --database-from-env GATEWAY_DATABASE_PATH -- node dist\/recoverGatewayDatabase\.js/u, "node dist/recoverGatewayDatabase.js"],
       ["scripts/gateway-release-capabilities.json", /"protectedWalRecoveryV1": true/u, '"protectedWalRecoveryV1": false'],
       ["scripts/runtime-tool-manifest.mjs", /apps\/gateway\/src\/recoverGatewayDatabase\.ts/u, "apps/gateway/src/missing.ts"],
@@ -170,6 +173,8 @@ test("rejects additive workspace bypasses, shell indirection, and duplicate Dock
       "node ./apps/gateway/dist/index.js",
       "node /app/apps/gateway/dist/migrate.js --database /data/gateway.sqlite",
       "node apps//gateway//dist//provisionFederationService.js",
+      "node apps/gateway/dist/provisionDshMemberCli.js",
+      "node /app/apps/gateway/dist/provisionDshMemberCli.js",
       "node -- apps/gateway/dist/recoverGatewayDatabase.js",
       "env NODE_ENV=production node apps/gateway/dist/index.js",
       "sh -c 'env X=1 node -- /app/apps/gateway/dist/migrate.js'"

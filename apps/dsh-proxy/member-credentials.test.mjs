@@ -1,0 +1,2 @@
+import './test-network-guard.mjs';import {test} from 'node:test';import assert from 'node:assert/strict';import {parseOpenAIKey} from './member-credentials.mjs';
+test('data-only exact one OpenAI key, no shell evaluation or ambiguity',()=>{assert.equal(parseOpenAIKey('OTHER=ignored\nOPENAI_API_KEY="sk-synthetic123"'),'sk-synthetic123');for(const text of ['OPENAI_API_KEY=sk-12345678\nOPENAI_API_KEY=sk-abcdefgh','export OPENAI_API_KEY=sk-12345678','OPENAI_API_KEY=$(cmd)','OPENAI_API_KEY='])assert.throws(()=>parseOpenAIKey(text));});

@@ -1,3 +1,5 @@
+import type { FastifyInstance } from "fastify";
+import { loadGatewayExecutionMode, loadGatewayListenerConfig } from "./gatewayExecutionMode.js";
 import { resolve } from "node:path";
 import { requireInheritedGatewayDatabaseLock } from "./databaseLock.js";
 import { createGatewayProcessLifecycle } from "./gatewayProcessLifecycle.js";
@@ -20,45 +22,59 @@ try {
 }
 
 try {
-  const [{ buildGatewayApp }, { buildProviderRuntime, loadGatewayConfig }] =
-    await Promise.all([import("./app.js"), import("./config.js")]);
-  const config = loadGatewayConfig();
-  if (config.databasePath !== launchDatabasePath) {
-    throw new Error("GATEWAY_DATABASE_LOCK_INVALID");
+  const executionMode = loadGatewayExecutionMode();
+  let app: FastifyInstance;
+  let listener: { host: string; port: number };
+  if (executionMode.maintenance === "validation") {
+    listener = loadGatewayListenerConfig();
+    const { buildMaintenanceApp } = await import("./maintenanceApp.js");
+    app = buildMaintenanceApp();
+  } else {
+    const [{ buildGatewayApp }, { buildProviderRuntime, loadGatewayConfig }] =
+      await Promise.all([import("./app.js"), import("./config.js")]);
+    const config = loadGatewayConfig();
+    if (config.databasePath !== launchDatabasePath) {
+      throw new Error("GATEWAY_DATABASE_LOCK_INVALID");
+    }
+    listener = { host: config.host, port: config.port };
+    const runtime = buildProviderRuntime(config.providerRuntime);
+    app = await buildGatewayApp({
+      databaseOpenRequest: { intent: "gateway-existing" },
+      databasePath: config.databasePath,
+      attachmentRoot: config.attachmentRoot,
+      attachmentQuotaBytes: config.attachmentQuotaBytes,
+      deviceToken: config.deviceToken,
+      mode: config.mode,
+      ...(config.dshCentralModels ? { dshCentralModels: config.dshCentralModels, legacyDshBindings: config.dshCentralModels.legacyDshBindings } : {}),
+      ...(config.providerCosts ? { providerCosts: config.providerCosts } : {}),
+      ...(config.speakerMonitor ? { speakerMonitor: config.speakerMonitor } : {}),
+      adminWebEnabled: config.adminWebEnabled,
+      ...(config.productionAdminEntryPath === undefined
+        ? {}
+        : {
+            productionAdminEntryPath: config.productionAdminEntryPath,
+            productionAdminActivationPath: config.productionAdminActivationPath!,
+            adminWebOrigin: config.adminWebOrigin!,
+            ...(config.additionalAdminWebOrigin === undefined ? {} : { additionalAdminWebOrigin: config.additionalAdminWebOrigin })
+          }),
+      providerRouter: runtime.router,
+      configuredAgentRuntimes: runtime.agents,
+      ...(runtime.dshAgents===undefined?{}:{dshAgents:runtime.dshAgents}),
+      authoritativeAgentRuntimeCatalog: runtime.authoritative,
+      ...(config.canvasBaseUrl === undefined
+        ? {}
+        : {
+            canvasBaseUrl: config.canvasBaseUrl,
+            canvasAllowContainerService: config.canvasAllowContainerService
+          }),
+      ...(config.previewAdminEntryPath === undefined
+        ? {}
+        : {
+            previewAdminEntryPath: config.previewAdminEntryPath,
+            previewAdminOrigin: config.previewAdminOrigin!
+          })
+    });
   }
-  const runtime = buildProviderRuntime(config.providerRuntime);
-  const app = await buildGatewayApp({
-    databaseOpenRequest: { intent: "gateway-existing" },
-    databasePath: config.databasePath,
-    attachmentRoot: config.attachmentRoot,
-    attachmentQuotaBytes: config.attachmentQuotaBytes,
-    deviceToken: config.deviceToken,
-    mode: config.mode,
-    ...(config.speakerMonitor ? { speakerMonitor: config.speakerMonitor } : {}),
-    adminWebEnabled: config.adminWebEnabled,
-    ...(config.productionAdminEntryPath === undefined
-      ? {}
-      : {
-          productionAdminEntryPath: config.productionAdminEntryPath,
-          productionAdminActivationPath: config.productionAdminActivationPath!,
-          adminWebOrigin: config.adminWebOrigin!
-        }),
-    providerRouter: runtime.router,
-    configuredAgentRuntimes: runtime.agents,
-    authoritativeAgentRuntimeCatalog: runtime.authoritative,
-    ...(config.canvasBaseUrl === undefined
-      ? {}
-      : {
-          canvasBaseUrl: config.canvasBaseUrl,
-          canvasAllowContainerService: config.canvasAllowContainerService
-        }),
-    ...(config.previewAdminEntryPath === undefined
-      ? {}
-      : {
-          previewAdminEntryPath: config.previewAdminEntryPath,
-          previewAdminOrigin: config.previewAdminOrigin!
-        })
-  });
   lifecycle = createGatewayProcessLifecycle({ app, lock: launchLock });
 
   const shutdown = async (signal: string) => {
@@ -75,7 +91,7 @@ try {
   process.once("SIGINT", () => requestShutdown("SIGINT"));
   process.once("SIGTERM", () => requestShutdown("SIGTERM"));
 
-  await app.listen({ host: config.host, port: config.port });
+  await app.listen(listener);
 } catch (error) {
   if (lifecycle !== undefined) await lifecycle.close();
   if (error instanceof Error && error.message === "GATEWAY_DATABASE_LOCK_INVALID") {

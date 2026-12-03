@@ -1,0 +1,756 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "protocolVersion": {
+      "type": "number",
+      "const": 1
+    },
+    "workflowId": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+    },
+    "sourceId": {
+      "type": "string",
+      "pattern": "^codebase:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+    },
+    "sourceRevision": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    },
+    "sourceHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "manifestHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "fragmentId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "fragmentHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "sourceAnchor": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "code_structure"
+        },
+        "value": {
+          "type": "object",
+          "properties": {
+            "workflow_id": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            },
+            "source_id": {
+              "type": "string",
+              "pattern": "^codebase:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            },
+            "source_revision": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "manifest_hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "snapshot_hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "fragment_hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "relative_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+            },
+            "qualified_name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "native_kind": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "stable_object_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "file_hash": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "workflow_id",
+            "source_id",
+            "source_revision",
+            "manifest_hash",
+            "snapshot_hash",
+            "fragment_hash",
+            "relative_path",
+            "qualified_name",
+            "native_kind",
+            "stable_object_id",
+            "file_hash"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "type",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "relatedFiles": {
+      "maxItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "heuristic_target",
+              "reference_target"
+            ]
+          },
+          "relativePath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+          },
+          "fileHash": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 2097152
+          }
+        },
+        "required": [
+          "role",
+          "relativePath",
+          "fileHash",
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "referenceDiagnostics": {
+      "maxItems": 10000,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "reportedTarget": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+          }
+        },
+        "required": [
+          "file",
+          "reason"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "structure": {
+      "anyOf": [
+        {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+                },
+                "qualified_name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                "signature": {
+                  "type": "string",
+                  "const": ""
+                },
+                "type": {
+                  "type": "string",
+                  "const": "CodeFolder"
+                },
+                "native_kind": {
+                  "type": "string",
+                  "const": "Folder"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "path",
+                "qualified_name",
+                "signature",
+                "type",
+                "native_kind"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+                },
+                "qualified_name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                "signature": {
+                  "type": "string",
+                  "maxLength": 65536
+                },
+                "type": {
+                  "type": "string",
+                  "const": "CodeFile"
+                },
+                "native_kind": {
+                  "type": "string",
+                  "const": "File"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "path",
+                "qualified_name",
+                "signature",
+                "type",
+                "native_kind"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+                },
+                "qualified_name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                "signature": {
+                  "type": "string",
+                  "maxLength": 65536
+                },
+                "type": {
+                  "type": "string",
+                  "const": "CodeSymbol"
+                },
+                "native_kind": {
+                  "type": "string",
+                  "enum": [
+                    "Module",
+                    "Function",
+                    "Method",
+                    "Class",
+                    "Interface",
+                    "Variable",
+                    "Route",
+                    "Channel"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "path",
+                "qualified_name",
+                "signature",
+                "type",
+                "native_kind"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "STATIC_REFERENCES",
+                "STATIC_CALLS",
+                "CODE_CONTAINS",
+                "STATIC_DEPENDS_ON",
+                "SUGGESTED_CODE_RELATION"
+              ]
+            },
+            "from_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "to_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "native_kind": {
+              "type": "string",
+              "enum": [
+                "PYTHON_AST_REFERENCE",
+                "CONTAINS_FOLDER",
+                "CONTAINS_FILE",
+                "CALLS",
+                "DEFINES",
+                "IMPORTS",
+                "USES",
+                "HTTP_CALLS",
+                "CROSS_HTTP_CALLS",
+                "CROSS_ASYNC_CALLS",
+                "CROSS_CHANNEL"
+              ]
+            },
+            "reference_validation": {
+              "type": "object",
+              "properties": {
+                "algorithm": {
+                  "type": "string",
+                  "const": "python-ast-static-reference/1"
+                },
+                "parser": {
+                  "type": "string",
+                  "const": "cpython-3.12"
+                },
+                "coverage": {
+                  "type": "string",
+                  "const": "bounded"
+                },
+                "source_file": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+                },
+                "source_hash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "target_file": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+                },
+                "target_hash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "target_qualified_name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                "target_location": {
+                  "type": "object",
+                  "properties": {
+                    "start_line": {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 2000000
+                    },
+                    "start_column": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 2097152
+                    },
+                    "end_line": {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 2000000
+                    },
+                    "end_column": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 2097152
+                    }
+                  },
+                  "required": [
+                    "start_line",
+                    "start_column",
+                    "end_line",
+                    "end_column"
+                  ],
+                  "additionalProperties": false
+                },
+                "references": {
+                  "minItems": 1,
+                  "maxItems": 10000,
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "local_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096
+                      },
+                      "import_module": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096
+                      },
+                      "import_location": {
+                        "type": "object",
+                        "properties": {
+                          "start_line": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 2000000
+                          },
+                          "start_column": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 2097152
+                          },
+                          "end_line": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 2000000
+                          },
+                          "end_column": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 2097152
+                          }
+                        },
+                        "required": [
+                          "start_line",
+                          "start_column",
+                          "end_line",
+                          "end_column"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "reference_location": {
+                        "type": "object",
+                        "properties": {
+                          "start_line": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 2000000
+                          },
+                          "start_column": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 2097152
+                          },
+                          "end_line": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 2000000
+                          },
+                          "end_column": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 2097152
+                          }
+                        },
+                        "required": [
+                          "start_line",
+                          "start_column",
+                          "end_line",
+                          "end_column"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "expression": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096
+                      },
+                      "scope_qualified_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512
+                      }
+                    },
+                    "required": [
+                      "local_name",
+                      "import_module",
+                      "import_location",
+                      "reference_location",
+                      "expression",
+                      "scope_qualified_name"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "algorithm",
+                "parser",
+                "coverage",
+                "source_file",
+                "source_hash",
+                "target_file",
+                "target_hash",
+                "target_qualified_name",
+                "target_location",
+                "references"
+              ],
+              "additionalProperties": false
+            },
+            "accuracy": {
+              "type": "string",
+              "const": "unverified_heuristic"
+            },
+            "heuristic_match": {
+              "type": "object",
+              "properties": {
+                "match_basis": {
+                  "type": "string",
+                  "const": "native_http_route_match"
+                },
+                "request_method": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "url_path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "target_repository": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+                },
+                "target_file": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+                },
+                "target_function": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "target_file_hash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "target_route_method": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                }
+              },
+              "required": [
+                "match_basis",
+                "request_method",
+                "url_path",
+                "target_repository",
+                "target_file",
+                "target_function",
+                "target_file_hash",
+                "target_route_method"
+              ],
+              "additionalProperties": false
+            },
+            "runtime_observed": {
+              "type": "boolean",
+              "const": false
+            },
+            "sites": {
+              "maxItems": 10000,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "line": {
+                    "type": "string",
+                    "maxLength": 4096
+                  },
+                  "strategy": {
+                    "type": "string",
+                    "maxLength": 4096
+                  }
+                },
+                "required": [
+                  "line",
+                  "strategy"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "id",
+            "type",
+            "from_id",
+            "to_id",
+            "native_kind",
+            "runtime_observed",
+            "sites"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "stableObjectId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "nativeKind": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "runtimeObserved": {
+      "type": "boolean",
+      "const": false
+    },
+    "file": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "relativePath": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "pattern": "^(?!\\/)(?![A-Za-z]:)(?!.*\\\\)(?!\\.{1,2}(?:\\/|$))(?!.*\\/\\.{1,2}(?:\\/|$))(?!.*\\/\\/)(?!.*\\/$)(?!.*[\\x00-\\x1f\\x7f]).+$"
+            },
+            "fileHash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 2097152
+            }
+          },
+          "required": [
+            "relativePath",
+            "fileHash",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "protocolVersion",
+    "workflowId",
+    "sourceId",
+    "sourceRevision",
+    "sourceHash",
+    "manifestHash",
+    "fragmentId",
+    "fragmentHash",
+    "sourceAnchor",
+    "structure",
+    "stableObjectId",
+    "nativeKind",
+    "runtimeObserved",
+    "file"
+  ],
+  "additionalProperties": false
+}

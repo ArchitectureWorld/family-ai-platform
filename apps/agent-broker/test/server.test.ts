@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   access,
   chmod,
@@ -18,7 +18,9 @@ import http from "node:http";
 import net, { type Server as NetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import {BrokerProviderAdapter} from "@family-ai/provider-adapter-sdk";
 import {
   agentInvocationResultV1Schema,
   type AgentInvocationRequestV1
@@ -257,17 +259,17 @@ describe("Unix-socket Agent Broker", () => {
       agents: [
         expect.objectContaining({
           agentRef: "agent:hermes-jarvis",
-          displayName: "朱宁",
+          displayName: "家庭管家",
           status: "available"
         }),
         expect.objectContaining({
           agentRef: "agent:hermes-zzh",
-          displayName: "于途",
+          displayName: "助理甲",
           status: "available"
         }),
         expect.objectContaining({
           agentRef: "agent:hermes-nsy",
-          displayName: "乔晶晶",
+          displayName: "助理乙",
           status: "available"
         })
       ]
@@ -375,15 +377,21 @@ describe("Unix-socket Agent Broker", () => {
     expect(records[0]?.frame).toEqual({
       protocolVersion: 1,
       profile: "default",
-      query: "SENTINEL_PRIVATE_PROMPT"
+      query: "SENTINEL_PRIVATE_PROMPT",
+      nativeScope:{actorContextRef:"actor-context:broker-test-1",product:"family",agentRef:"agent:hermes-jarvis",localSessionRef:"local-session:jarvis-1"},
+      nativeAudit:{invocationRef:"invocation:jarvis-1",correlationRef:"correlation:broker-test-1"},
+      traceId:expect.stringMatching(/^trace:[a-f0-9]{32}$/)
     });
-    expect(records[1]?.frame.profile).toBe("zzh");
-    expect(records[2]?.frame.profile).toBe("nsy");
+    expect(records[1]?.frame.profile).toBe("profile_a");
+    expect(records[2]?.frame.profile).toBe("profile_b");
     expect(records[4]?.frame).toEqual({
       protocolVersion: 1,
-      profile: "zzh",
+      profile: "profile_a",
       query: "SENTINEL_PRIVATE_PROMPT",
-      resume: "session-zzh"
+      resume: "session-zzh",
+      nativeScope:{actorContextRef:"actor-context:broker-test-1",product:"family",agentRef:"agent:hermes-zzh",localSessionRef:"local-session:broker-test-1"},
+      nativeAudit:{invocationRef:"invocation:zzh-resume-target",correlationRef:"correlation:broker-test-1"},
+      traceId:expect.stringMatching(/^trace:[a-f0-9]{32}$/)
     });
     for (const record of records) {
       expect(record.args.join(" ")).not.toContain("SENTINEL_PRIVATE_PROMPT");
@@ -673,6 +681,75 @@ describe("Unix-socket Agent Broker", () => {
     await expect.poll(() => processState(descendantPid)).toBe("gone");
   });
 
+  it.each([1000, 2000])('returns a typed timeout within the capped %i ms total, with no orphan',async(capMs)=>{
+    const {root,runtimeDirectory,socketPath}=await fixture();const pidPath=join(root,'budget-child.pid'),script=join(root,'budget-hang.mjs');
+    await writeFile(script,`import{spawn}from'node:child_process';import{writeFileSync}from'node:fs';const c=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:'ignore'});writeFileSync(process.argv[2],String(c.pid));process.stderr.write('SENTINEL_PRIVATE_STDERR');process.on('SIGTERM',()=>{});setInterval(()=>{},1000);`);
+    const brokerLogs:AgentBrokerLogEntry[]=[],adapterLogs:any[]=[];
+    await startBroker({runtimeDirectory,socketPath,executable:process.execPath,prefixArgs:[script,pidPath],processCwd:()=>root,runtimeProbe:async()=>true,terminationGraceMs:250,logger:e=>brokerLogs.push(e)});
+    const adapter=new BrokerProviderAdapter({socketPath,providerProfileRef:'provider-profile:broker-jarvis',targetAgentRef:'agent:hermes-jarvis',maxDeadlineMs:capMs,logger:e=>adapterLogs.push(e)});
+    const start=Date.now();const result=await adapter.invoke({protocolVersion:'1.0',invocationRef:'invocation:budget',correlationRef:'correlation:budget',idempotencyKey:'synthetic-budget-key',requestedAt:new Date().toISOString(),providerProfileRef:'provider-profile:broker-jarvis',targetAgentRef:'agent:hermes-jarvis',conversationRef:'conversation:budget',content:[{type:'text',text:'SENTINEL_PRIVATE_PROMPT'}],timeoutMs:2000});
+    expect(result).toMatchObject({status:'timed_out',error:{code:'PROVIDER_TIMEOUT'}});expect(Date.now()-start).toBeLessThan(capMs);
+    expect(adapterLogs.at(-1)).toMatchObject({event:'broker_response',status:'timed_out'});
+    const trace=adapterLogs[0].traceId;expect(trace).toMatch(/^trace:[a-f0-9]{32}$/);expect(brokerLogs.find(e=>e.event==='invocation_completed')).toMatchObject({traceId:trace,status:'timed_out'});
+    expect(JSON.stringify([...brokerLogs,...adapterLogs])).not.toMatch(/SENTINEL_PRIVATE|invocation:budget|correlation:budget|\/home\//);
+    const pid=Number(await readFile(pidPath,'utf8'));await expect.poll(()=>processState(pid)).toBe('gone');
+  },10000);
+
+  it("runs the matching SDK, Broker and actual bridge bundle without external services", async () => {
+    const { root, runtimeDirectory, socketPath } = await fixture();
+    const isolatedHome = join(root, "isolated-home");
+    await mkdir(join(isolatedHome, "profiles", "profile_a"), { recursive: true });
+    const bridgeSource = new URL("../runtime/hermes_machine_bridge.py", import.meta.url).pathname;
+    const wrapper = join(root, "isolated_bridge.py");
+    await writeFile(wrapper, `import importlib.util, os, sys
+sys.dont_write_bytecode = True
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("actual_bridge", ${JSON.stringify(bridgeSource)})
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+os.environ["HERMES_HOME"] = ${JSON.stringify(isolatedHome)}
+def deny_network(*args, **kwargs):
+    raise RuntimeError("network forbidden in bundle fixture")
+bridge.urlopen = deny_network
+raise SystemExit(bridge.main())
+`);
+    await writeFile(join(root, "cli.py"), `import sys
+def main(**kwargs):
+    assert kwargs["query"] == "SENTINEL_PRIVATE_BUNDLE"
+    print("synthetic bundle reply")
+    print("session_id: bundle-session", file=sys.stderr)
+`);
+    await writeFile(join(root,"hermes_native_runtime.py"),`class NativeRuntime:
+ def __init__(self,source,scope,runtime_root=None):
+  assert source.name=='profile_a'
+  assert scope['actorContextRef']=='actor-context:bundle'
+ def invoke(self,query,resume=None,audit=None,delivery=None):
+  assert query=='SENTINEL_PRIVATE_BUNDLE'
+  assert audit['invocationRef']=='invocation:bundle'
+  return 'hermes-native-'+'a'*32,'synthetic bundle reply'
+ def close(self):
+  pass
+`);
+    const brokerLogs: AgentBrokerLogEntry[] = [];
+    const adapterLogs: any[] = [];
+    await startBroker({ runtimeDirectory, socketPath, executable: "/usr/bin/python3", prefixArgs: [wrapper], processCwd: () => root, runtimeProbe: async () => true, logger: entry => brokerLogs.push(entry) });
+    const adapter = new BrokerProviderAdapter({ socketPath, providerProfileRef: "provider-profile:broker-zzh", targetAgentRef: "agent:hermes-zzh", logger: entry => adapterLogs.push(entry) });
+    const result = await adapter.invoke({ protocolVersion: "1.0", invocationRef: "invocation:bundle", correlationRef: "correlation:bundle", idempotencyKey: "bundle-key", requestedAt: new Date().toISOString(), providerProfileRef: "provider-profile:broker-zzh", targetAgentRef: "agent:hermes-zzh", conversationRef: "conversation:bundle", content: [{ type: "text", text: "SENTINEL_PRIVATE_BUNDLE" }], timeoutMs: 2000 });
+    expect(result.status).toBe("succeeded");
+    const phases = brokerLogs.filter(entry => entry.event === "hermes_phase");
+    expect(phases.map(entry => entry.phase)).toEqual(["frame_validated", "profile_scoped"]);
+    expect(phases.every(entry => entry.traceId === adapterLogs[0].traceId)).toBe(true);
+    expect(JSON.stringify([...brokerLogs, ...adapterLogs])).not.toMatch(/SENTINEL_PRIVATE|invocation:bundle|correlation:bundle|isolated-home|bundle-session/);
+  });
+
+  it('honors both sides of the execution boundary without extending the transport budget',async()=>{
+    const {root,runtimeDirectory,socketPath}=await fixture();const script=join(root,'budget-boundary.mjs');
+    await writeFile(script,`let raw='';for await(const x of process.stdin)raw+=x;const frame=JSON.parse(raw);process.stderr.write('broker_phase:'+JSON.stringify({traceId:frame.traceId,phase:'cli_started',elapsedMs:1,privateValue:'SENTINEL_PRIVATE_INJECTED'})+'\\n');setTimeout(()=>{console.log('safe synthetic reply');console.error('session_id: boundary-session');},frame.query==='before'?1250:1700);`);
+    const logs:AgentBrokerLogEntry[]=[];await startBroker({runtimeDirectory,socketPath,executable:process.execPath,prefixArgs:[script],processCwd:()=>root,runtimeProbe:async()=>true,logger:e=>logs.push(e)});
+    for(const [query,status] of [['before','succeeded'],['after','timed_out']]){const began=Date.now();const r=await udsRequest(socketPath,'POST','/v1/invocations',requestFor('agent:hermes-zzh',{invocationRef:'invocation:boundary-'+query,prompt:query!,timeoutMs:2000}));expect(r.body).toMatchObject({status});expect(Date.now()-began).toBeLessThan(2000);}
+    expect(logs.filter(e=>e.event==='hermes_phase')).toEqual([]);expect(JSON.stringify(logs)).not.toContain('SENTINEL_PRIVATE');
+  },10000);
+
   it("uses zero-wait admission and returns typed busy without spawning beyond maxConcurrency", async () => {
     const { root, runtimeDirectory, socketPath } = await fixture();
     const capturePath = join(root, "admission.jsonl");
@@ -873,6 +950,109 @@ describe("Unix-socket Agent Broker", () => {
       body: { status: "timed_out" }
     });
     await expect(access(spawnedPath)).rejects.toThrow();
+  });
+
+  it("bridges SQLite-backed native tool checkpoints through the strict SDK without a provider call",async()=>{
+    const {root,runtimeDirectory,socketPath}=await fixture();
+    const runtimeSource=new URL("../runtime/",import.meta.url).pathname;
+    const testSource=new URL("./hermesNativeRuntime.test.py",import.meta.url).pathname;
+    // Default is a stdlib-only test dependency, never a production Hermes substitute.
+    // The exact same assertions also run against installed Hermes when explicitly configured.
+    const hermesSource=process.env.FAMILY_AI_HERMES_TEST_ROOT??fileURLToPath(new URL("./fixtures/native_hermes/",import.meta.url));
+    // Resolve before the restricted child environment: without PATH, Python's
+    // sys.executable is empty and the cancellation fixture cannot spawn its child.
+    const python=process.env.FAMILY_AI_HERMES_TEST_PYTHON??execFileSync("python3",["-B","-c","import sys;print(sys.executable)"],{encoding:"utf8"}).trim();
+    await writeFile(join(root,"config.yaml"),JSON.stringify({model:{default:"isolated-model",provider:"custom:isolated"},custom_providers:[{name:"isolated",base_url:"https://isolated.invalid/v1",key_env:"FAMILY_NATIVE_TEST_KEY"}]}));
+    await writeFile(join(root,".env"),"FAMILY_NATIVE_TEST_KEY=isolated-native-fixture-key\n",{mode:0o600});
+    const entry=join(root,"native-entry.py");
+    await writeFile(entry,`import importlib.util,os,sys,types,sqlite3
+from pathlib import Path
+os.environ['HERMES_HOME']=sys.argv[1]
+os.environ['FAMILY_AI_HERMES_TEST_ROOT']=${JSON.stringify(hermesSource)}
+sys.path.insert(0,${JSON.stringify(hermesSource)})
+sys.path.insert(0,${JSON.stringify(runtimeSource)})
+spec=importlib.util.spec_from_file_location('native_fixture_agent',${JSON.stringify(testSource)})
+fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+class SlowAgent(fixture.FakeAgent):
+ def run_conversation(self,user_message,conversation_history):
+  if user_message=='__cancelled_resumed_native__':
+   import subprocess,time,signal
+   self.db.append_message(self.session,'user',user_message)
+   child=subprocess.Popen([sys.executable,'-c',"import signal,time;signal.signal(signal.SIGTERM,lambda *args:None);time.sleep(999)"],start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+   (root.parent/'native-escaped.pid').write_text(str(child.pid))
+   signal.signal(signal.SIGTERM,lambda *args:None)
+   time.sleep(999)
+  return super().run_conversation(user_message,conversation_history)
+sys.modules['run_agent']=types.SimpleNamespace(AIAgent=SlowAgent)
+original=sqlite3.connect
+root=Path(os.environ['HERMES_HOME'])/'broker-native-sessions'
+def guarded(database,*args,**kwargs):
+ candidate=str(database).removeprefix('file:').split('?')[0]
+ assert candidate==':memory:' or str(Path(candidate).resolve()).startswith(str(root)), 'private DB access rejected'
+ return original(database,*args,**kwargs)
+sqlite3.connect=guarded
+import hermes_machine_bridge
+raise SystemExit(hermes_machine_bridge.main())
+`);
+    await startBroker({runtimeDirectory,socketPath,executable:python,prefixArgs:["-B",entry,root],processCwd:()=>root,checkpointHome:()=>root,runtimeProbe:async()=>true});
+    const adapter=new BrokerProviderAdapter({socketPath,targetAgentRef:"agent:hermes-jarvis",providerProfileRef:"provider-profile:test"});
+    const invocation=requestFor("agent:hermes-jarvis",{invocationRef:"invocation:native-db",timeoutMs:30000});
+    const result=await adapter.invokeFederated(invocation);expect(result.status).toBe("succeeded");expect(result.output).toBe("completed with tools");
+    expect(result.externalSessionRef).toMatch(/^external-session:hermes-jarvis-hermes-native-[a-f0-9]{32}$/);
+    const control={protocolVersion:1 as const,actorContextRef:invocation.actorContextRef,product:invocation.product,agentRef:invocation.agentRef,localSessionRef:invocation.localSessionRef,externalSessionRef:result.externalSessionRef};
+    const described=await adapter.controlSession("describe",control);expect(described.format).toBe("hermes-state-v1");expect(described.lastInvocationRef).toBe(invocation.invocationRef);expect(described.messageCount).toBe(4);
+    const checkpoint=await adapter.controlSession("checkpoint",{...control,historySha256:described.historySha256});expect(checkpoint.state).toBe("hibernated");
+    const {externalSessionRef:_,...scope}=control;
+    const restored=await adapter.controlSession("restore",{...scope,checkpointRef:checkpoint.checkpointRef!,historySha256:checkpoint.historySha256});expect(restored.state).toBe("restored");expect(restored.externalSessionRef).not.toBe(result.externalSessionRef);expect(restored.lastTurnResponseSha256).toBe(described.lastTurnResponseSha256);
+    expect(await adapter.controlSession("restore",{...scope,checkpointRef:checkpoint.checkpointRef!,historySha256:checkpoint.historySha256})).toEqual(restored);
+    const cancellation={...invocation,invocationRef:"invocation:native-resume-cancel",correlationRef:"correlation:native-resume-cancel",externalSessionRef:restored.externalSessionRef,prompt:"__cancelled_resumed_native__"};
+    const pending=adapter.invokeFederated(cancellation);
+    const escapedPath=join(root,"native-escaped.pid");await expect.poll(()=>readFile(escapedPath,"utf8").then(Number,()=>0),{timeout:15000}).toBeGreaterThan(0);const escaped=Number(await readFile(escapedPath,"utf8"));
+    expect((await adapter.cancelFederated(cancellation)).status).toBe("cancelled");expect((await pending).status).toBe("cancelled");expect(await processState(escaped)).toBe("gone");
+    const recovered=await adapter.controlSession("describe",{...control,externalSessionRef:restored.externalSessionRef});expect(recovered.historySha256).toBe(described.historySha256);expect(recovered.lastInvocationRef).toBe(invocation.invocationRef);
+    const next=await adapter.invokeFederated({...invocation,invocationRef:"invocation:native-after-cancel",correlationRef:"correlation:native-after-cancel",externalSessionRef:restored.externalSessionRef});expect(next.status).toBe("succeeded");
+    expect((await adapter.controlSession("describe",{...control,externalSessionRef:restored.externalSessionRef})).messageCount).toBe(8);
+  },60000);
+
+  it("bridges scoped direct text checkpoints through SDK, releases the old session and restores a new id",async()=>{
+    const {root,runtimeDirectory,socketPath}=await fixture();
+    await writeFile(join(root,"config.yaml"),"direct_openai_compat: true\nmodel:\n  default: test-model\n  base_url: https://isolated.invalid/v1\n  api_key: isolated-test-key\n");await mkdir(join(root,"broker-sessions"),{mode:0o700});
+    const script=join(root,"direct-session.mjs");
+    await writeFile(script,`import {readFileSync,writeFileSync} from 'node:fs';import {join} from 'node:path';let input='';for await(const chunk of process.stdin)input+=chunk;const frame=JSON.parse(input);const raw=frame.resume??'direct-test-session';const path=join(process.argv[2],'broker-sessions',raw+'.json');let history=frame.resume?JSON.parse(readFileSync(path,'utf8')):[];history.push({role:'user',content:frame.query},{role:'assistant',content:'direct control test answer'});writeFileSync(path,JSON.stringify(history),{mode:0o600});console.log('direct control test answer');console.error('session_id: '+raw);`);
+    await startBroker({runtimeDirectory,socketPath,executable:process.execPath,prefixArgs:[script,root],processCwd:()=>root,checkpointHome:()=>root,runtimeProbe:async()=>true});
+    const adapter=new BrokerProviderAdapter({socketPath,targetAgentRef:"agent:hermes-jarvis",providerProfileRef:"provider-profile:test"});
+    const invocation=requestFor("agent:hermes-jarvis",{invocationRef:"invocation:direct-checkpoint",timeoutMs:5000});
+    const result=await adapter.invokeFederated(invocation);
+    expect(await adapter.cancelFederated(invocation)).toEqual(result);
+    const control={protocolVersion:1 as const,actorContextRef:invocation.actorContextRef,product:invocation.product,agentRef:invocation.agentRef,localSessionRef:invocation.localSessionRef,externalSessionRef:result.externalSessionRef};
+    const described=await adapter.controlSession("describe",control);
+    const checkpoint=await adapter.controlSession("checkpoint",{...control,historySha256:described.historySha256});
+    expect(checkpoint.state).toBe("hibernated");await expect(access(join(root,"broker-sessions","direct-test-session.json"))).rejects.toThrow();
+    const {externalSessionRef:_,...base}=control;
+    const restored=await adapter.controlSession("restore",{...base,checkpointRef:checkpoint.checkpointRef!,historySha256:checkpoint.historySha256});
+    expect(restored.externalSessionRef).not.toBe(result.externalSessionRef);
+    expect((await adapter.controlSession("describe",{...control,externalSessionRef:restored.externalSessionRef})).historySha256).toBe(checkpoint.historySha256);
+    const next=await adapter.invokeFederated({...invocation,invocationRef:"invocation:direct-after-restore",correlationRef:"correlation:direct-after-restore",externalSessionRef:restored.externalSessionRef});expect(next.status).toBe("succeeded");
+    expect((await adapter.controlSession("describe",{...control,externalSessionRef:restored.externalSessionRef})).messageCount).toBe(4);
+  });
+
+  it("explicit cancellation waits for process-group release and is scope-safe and idempotent", async () => {
+    const { root, runtimeDirectory, socketPath } = await fixture();
+    const pidPath = join(root, "cancel.pid");
+    const script = join(root, "cancel.mjs");
+    await writeFile(script, `import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[2], String(process.pid)); process.on('SIGTERM',()=>{}); setInterval(()=>{},1000);`);
+    await startBroker({runtimeDirectory,socketPath,executable:process.execPath,prefixArgs:[script,pidPath],processCwd:()=>root,runtimeProbe:async()=>true,terminationGraceMs:30});
+    const body = requestFor("agent:hermes-jarvis", {invocationRef:"invocation:explicit-cancel",timeoutMs:5000});
+    const running = openUdsInvocation(socketPath,body);
+    await expect.poll(()=>access(pidPath).then(()=>true,()=>false)).toBe(true);
+    const rejected = await udsRequest(socketPath,"POST","/v1/invocations/cancel",{...body,localSessionRef:"local-session:wrong"});
+    expect(rejected.statusCode).toBe(404);
+    const cancelled = await udsRequest(socketPath,"POST","/v1/invocations/cancel",body);
+    expect(cancelled.statusCode).toBe(200);
+    expect((cancelled.body as {status:string}).status).toBe("cancelled");
+    expect(await processState(Number(await readFile(pidPath,"utf8")))).toBe("gone");
+    expect((await running.response).body).toEqual(cancelled.body);
+    expect((await udsRequest(socketPath,"POST","/v1/invocations/cancel",body)).body).toEqual(cancelled.body);
   });
 
   it("aborts the fake Hermes process group when the HTTP client disconnects", async () => {
@@ -1459,4 +1639,21 @@ describe("Unix-socket Agent Broker", () => {
     });
     expect(JSON.stringify(response.body)).not.toContain("SENTINEL_INTERNAL_SECRET");
   });
+});
+
+it('private recovery for old unknown calls never starts the worker',async()=>{
+ const {root,runtimeDirectory,socketPath}=await fixture();const capturePath=join(root,'recovery-capture.jsonl');const script=await writeFakeHermes(root,capturePath);
+ await startBroker({runtimeDirectory,socketPath,executable:process.execPath,prefixArgs:[script,capturePath],processCwd:()=>root,runtimeProbe:async()=>true});
+ const {prompt,...base}=requestFor('agent:hermes-zzh');const query={...base,requestSha256:'a'.repeat(64)};
+ const results=await Promise.all(Array.from({length:4},()=>udsRequest(socketPath,'POST','/v1/invocations/recover',query)));
+ expect(results.every(r=>r.statusCode===204)).toBe(true);expect(await readFile(capturePath,'utf8')).toBe('');
+});
+it('durable toolful completion can deliver a validated Node terminal without a worker receipt',async()=>{
+ const {root,runtimeDirectory,socketPath}=await fixture();const capturePath=join(root,'normal-native-result.jsonl');const script=await writeFakeHermes(root,capturePath);
+ await startBroker({runtimeDirectory,socketPath,executable:process.execPath,prefixArgs:[script,capturePath],processCwd:()=>root,runtimeProbe:async()=>true});
+ const adapter=new BrokerProviderAdapter({socketPath,targetAgentRef:'agent:hermes-zzh',providerProfileRef:'provider-profile:broker-zzh'});
+ const request=requestFor('agent:hermes-zzh',{resultPersistence:'durable-v1'});const result=await adapter.invokeFederated(request,undefined,{requestSha256:'a'.repeat(64)});
+ expect(result.status).toBe('succeeded');expect(result.output).toBe('safe reply for profile_a');
+ const {prompt,resultPersistence,...base}=request;expect(await adapter.recoverFederated({...base,requestSha256:'a'.repeat(64)})).toEqual(result);
+ expect((await readFile(capturePath,'utf8')).trim().split('\n')).toHaveLength(1);
 });

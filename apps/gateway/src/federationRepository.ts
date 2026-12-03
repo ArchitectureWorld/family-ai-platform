@@ -1,9 +1,13 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import {validateDshFederationDirectory,type DshFederationDirectoryEntry} from "./dshFederationDirectory.js";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type {
+  AgentInvocationResultV1,
   FederationActorContextV1,
   ProductId
 } from "@family-ai/contracts";
+import { workAuthorizationVerifyRequestSchema, type WorkAuthorizationVerification, type WorkAuthorizationVerifyRequest } from "@family-ai/contracts";
 import type { GatewayDatabase } from "./database.js";
+import { ChatWorkDomainRepository } from "./chatWorkDomain.js";
 
 export type FederationServiceProduct = Exclude<ProductId, "family">;
 export type DiscoveryKind =
@@ -60,6 +64,7 @@ export interface FederationSessionBinding {
 }
 
 export interface AuthorizedFederationAgent {
+  runtime: "hermes-local" | "dsh-local";
   agentRef: string;
   displayName: string;
   providerProfileRef: string;
@@ -294,16 +299,22 @@ function projectionRoles(row: LiveActorRow): readonly string[] {
 }
 
 export class FederationRepository {
+  private readonly dshAgents: readonly DshFederationDirectoryEntry[];
   private readonly now: () => Date;
   private readonly uuid: () => string;
+
+  // Read capabilities are short lived and deliberately fail closed across restart.
+  private readonly whoReadGrants = new Map<string, {context_ref:string;work_ref:string;payload_hash:string;source_sequence:number;expires_at:string}>();
 
   constructor(
     private readonly db: GatewayDatabase,
     options: {
       now?: () => Date;
       uuid?: () => string;
+      dshAgents?: readonly DshFederationDirectoryEntry[];
     } = {}
   ) {
+    this.dshAgents = validateDshFederationDirectory(options.dshAgents ?? []);
     this.now = options.now ?? (() => new Date());
     this.uuid = options.uuid ?? randomUUID;
   }
@@ -344,6 +355,87 @@ export class FederationRepository {
          ) VALUES(?, ?, ?, 'active', ?, NULL)`
       ).run(input.serviceRef, input.product, tokenHash, this.now().toISOString());
     }).immediate();
+  }
+
+  issueWorkAuthorization(input: {
+    entrySessionRef: string;
+    workRef: string;
+    operation: "create" | "revoke" | "review" | "read_who";
+    payloadHash: string;
+    sourceSequence: number;
+  }): { authorizationRef: string; expiresAt: string } {
+    return this.db.transaction(() => {
+      if (!/^[a-f0-9]{64}$/.test(input.payloadHash) || !["create", "revoke", "review", "read_who"].includes(input.operation)) {
+        throw new Error("WORK_AUTHORIZATION_INVALID");
+      }
+      const service = { serviceRef: "service:canvas", product: "canvas" as const };
+      const actor = this.issueActorContext({ service, entrySessionRef: input.entrySessionRef });
+      this.requireWorkAuthorizationScope(actor, input.workRef, input.sourceSequence);
+      const authorizationRef = `work-authorization:${randomBytes(32).toString("hex")}`;
+      if (input.operation === "read_who") {
+        const now = this.now().getTime();
+        for (const [key, value] of this.whoReadGrants) if (Date.parse(value.expires_at) <= now) this.whoReadGrants.delete(key);
+        if (this.whoReadGrants.size >= 4096) throw new Error("WORK_AUTHORIZATION_INVALID");
+        const expiresAt = new Date(Math.min(Date.parse(actor.expiresAt), now + 60_000)).toISOString();
+        this.whoReadGrants.set(sha256(authorizationRef), {context_ref:actor.contextRef,work_ref:input.workRef,payload_hash:input.payloadHash,source_sequence:input.sourceSequence,expires_at:expiresAt});
+        return {authorizationRef,expiresAt};
+      }
+      this.db.prepare(`INSERT INTO federation_work_authorizations
+        (reference_hash, context_ref, work_ref, operation, payload_hash, source_sequence, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(sha256(authorizationRef), actor.contextRef, input.workRef, input.operation, input.payloadHash, input.sourceSequence, actor.expiresAt);
+      return { authorizationRef, expiresAt: actor.expiresAt };
+    }).immediate();
+  }
+
+  verifyWorkAuthorization(
+    service: AuthenticatedFederationService,
+    input: Omit<WorkAuthorizationVerifyRequest, "protocolVersion">
+  ): WorkAuthorizationVerification {
+    this.requireActiveService(service);
+    const parsed = workAuthorizationVerifyRequestSchema.safeParse({ protocolVersion: 1, ...input });
+    if (!parsed.success || service.product !== "canvas") throw new Error("WORK_AUTHORIZATION_INVALID");
+    if (input.operation === "read_who") {
+      if (service.serviceRef !== "service:canvas") throw new Error("WORK_AUTHORIZATION_INVALID");
+      const key = sha256(input.authorizationRef);
+      const grant = this.whoReadGrants.get(key);
+      if (!grant || Date.parse(grant.expires_at) <= this.now().getTime()) {
+        this.whoReadGrants.delete(key);
+        throw new Error("WORK_AUTHORIZATION_INVALID");
+      }
+      if (!hashesEqual(grant.payload_hash, input.payloadHash)) throw new Error("WORK_AUTHORIZATION_INVALID");
+      const actor = this.getActorContext(service, grant.context_ref);
+      if (!actor) throw new Error("WORK_AUTHORIZATION_INVALID");
+      this.requireWorkAuthorizationScope(actor, grant.work_ref, grant.source_sequence);
+      return {protocolVersion:1,actor:{...actor,roles:[...actor.roles]},sourceWork:{schemaVersion:"resource-ref/1.0",system:"family-ai",kind:"work",id:grant.work_ref,uri:`ai://family-ai/work/${grant.work_ref}`},sourceSequence:grant.source_sequence};
+    }
+    const row = this.db.prepare(`SELECT * FROM federation_work_authorizations
+      WHERE reference_hash = ? AND expires_at > ?`
+    ).get(sha256(input.authorizationRef), this.now().toISOString()) as Record<string, unknown> | undefined;
+    if (!row || row.operation !== input.operation || !hashesEqual(String(row.payload_hash), input.payloadHash)) {
+      throw new Error("WORK_AUTHORIZATION_INVALID");
+    }
+    const actor = this.getActorContext(service, String(row.context_ref));
+    if (!actor) throw new Error("WORK_AUTHORIZATION_INVALID");
+    this.requireWorkAuthorizationScope(actor, String(row.work_ref), Number(row.source_sequence));
+    return {
+      protocolVersion: 1,
+      actor: { ...actor, roles: [...actor.roles] },
+      sourceWork: { schemaVersion: "resource-ref/1.0", system: "family-ai", kind: "work", id: String(row.work_ref), uri: `ai://family-ai/work/${row.work_ref}` },
+      sourceSequence: Number(row.source_sequence)
+    };
+  }
+
+  private requireWorkAuthorizationScope(actor: FederationActorContextV1, workRef: string, sourceSequence: number): void {
+    const audience = this.db.prepare(`SELECT eb.audience FROM entry_sessions es JOIN entry_bindings eb ON eb.entry_binding_ref = es.entry_binding_ref WHERE es.entry_session_ref = ?`).get(actor.entrySessionRef) as { audience: string } | undefined;
+    try {
+      const works = new ChatWorkDomainRepository(this.db, this.now);
+      const agent = works.resolveExecutionWorkAgent(actor.personRef, workRef);
+      const work = works.getWorkConversation(actor.personRef, agent, workRef);
+      if (audience?.audience !== "personal" || !work || work.lastSequence !== sourceSequence || work.status !== "active") throw new Error();
+    } catch {
+      throw new Error("WORK_AUTHORIZATION_INVALID");
+    }
   }
 
   authenticateService(token: string): AuthenticatedFederationService | null {
@@ -661,7 +753,7 @@ export class FederationRepository {
       actor.roles.includes("family_admin") ? 1 : 0,
       actor.personRef
     ) as Array<Record<string, unknown>>;
-    return rows.flatMap((row) => {
+    const hermes: AuthorizedFederationAgent[] = rows.flatMap((row) => {
       const agentRef = String(row.agent_ref);
       const providerProfileRef = String(row.provider_profile_ref);
       if (FEDERATION_AGENT_PROFILES.get(agentRef) !== providerProfileRef) {
@@ -671,9 +763,33 @@ export class FederationRepository {
         agentRef,
         displayName: String(row.display_name),
         providerProfileRef,
-        system: Number(row.system) === 1
+        system: Number(row.system) === 1,
+        runtime: "hermes-local" as const
       }];
     });
+    const dsh: AuthorizedFederationAgent[] = [];
+    // Service identity comes from the persisted server-issued context, never browser headers.
+    const contextService = actor.product === 'canvas' ? this.db.prepare(`SELECT fac.service_ref
+      FROM federation_actor_contexts fac JOIN federation_services fs ON fs.service_ref=fac.service_ref
+      WHERE fac.context_ref=? AND fac.product='canvas' AND fs.product='canvas'
+        AND fs.status='active' AND fac.family_ref=? AND fac.person_ref=? AND fac.expires_at>?`
+    ).get(actor.contextRef,actor.familyRef,actor.personRef,this.now().toISOString()) as {service_ref:string}|undefined : undefined;
+    for (const entry of this.dshAgents) {
+      if (!contextService || entry.serviceRef !== contextService.service_ref || entry.familyRef !== actor.familyRef || entry.personRef !== actor.personRef) continue;
+      const row = this.db.prepare(`SELECT a.display_name FROM agents a
+        JOIN agent_runtime_bindings rb ON rb.agent_ref=a.agent_ref AND rb.status='active'
+        JOIN provider_profiles pp ON pp.provider_profile_ref=rb.provider_profile_ref AND pp.provider_kind='dsh'
+        JOIN assistant_assignments aa ON aa.agent_ref=a.agent_ref
+          AND aa.provider_profile_ref=rb.provider_profile_ref AND aa.status='active'
+        JOIN persons p ON p.person_ref=aa.person_ref AND p.status='active'
+        JOIN family_memberships fm ON fm.person_ref=p.person_ref AND fm.status='active'
+        JOIN families f ON f.family_ref=fm.family_ref AND f.status='active'
+        WHERE a.agent_ref=? AND rb.provider_profile_ref=? AND p.person_ref=? AND f.family_ref=?`
+      ).get(entry.agentRef,entry.providerProfileRef,actor.personRef,actor.familyRef) as {display_name:string}|undefined;
+      if (row) dsh.push({agentRef:entry.agentRef,providerProfileRef:entry.providerProfileRef,
+        displayName:row.display_name,system:false,runtime:"dsh-local"});
+    }
+    return [...hermes,...dsh];
   }
 
   requireAuthorizedAgent(
@@ -723,6 +839,24 @@ export class FederationRepository {
     return null;
   }
 
+  getScopedSessionBinding(input: {product:FederationServiceProduct;familyRef:string;personRef:string;agentRef:string;localSessionRef:string}):FederationSessionBinding|null {
+    this.validateSessionBindingInput(input);
+    const row=this.db.prepare(`SELECT * FROM federation_session_bindings WHERE product=? AND family_ref=? AND person_ref=? AND agent_ref=? AND local_session_ref=?`).get(input.product,input.familyRef,input.personRef,input.agentRef,input.localSessionRef) as Record<string,unknown>|undefined;
+    return row?mapSessionBinding(row):null;
+  }
+
+  replaceRestoredSessionBinding(input: {
+    product: FederationServiceProduct; familyRef: string; personRef: string; agentRef: string; localSessionRef: string;
+    previousExternalSessionRef: string; externalSessionRef: string;
+  }): void {
+    this.validateSessionBindingInput(input);
+    this.db.transaction(()=>{
+      const row=this.db.prepare(`SELECT external_session_ref FROM federation_session_bindings WHERE product=? AND family_ref=? AND person_ref=? AND agent_ref=? AND local_session_ref=?`).get(input.product,input.familyRef,input.personRef,input.agentRef,input.localSessionRef) as {external_session_ref:string}|undefined;
+      if(!row || ![input.previousExternalSessionRef,input.externalSessionRef].includes(row.external_session_ref)) throw new Error("FEDERATION_SESSION_MISMATCH");
+      this.db.prepare(`UPDATE federation_session_bindings SET external_session_ref=?, updated_at=? WHERE product=? AND family_ref=? AND person_ref=? AND agent_ref=? AND local_session_ref=?`).run(input.externalSessionRef,this.now().toISOString(),input.product,input.familyRef,input.personRef,input.agentRef,input.localSessionRef);
+    }).immediate();
+  }
+
   claimInvocation(input: {
     serviceRef: string;
     product: FederationServiceProduct;
@@ -736,6 +870,7 @@ export class FederationRepository {
     correlationRef: string;
     requestSha256: string;
     timeoutMs: number;
+    resultPersistence?: "durable-v1";
   }): ClaimInvocationResult {
     this.validateSessionBindingInput(input);
     if (
@@ -822,6 +957,9 @@ export class FederationRepository {
         input.timeoutMs,
         claimedAtIso
       );
+      if (input.resultPersistence === "durable-v1") {
+        this.db.prepare("INSERT INTO federation_invocation_results(invocation_ref, protocol_version) VALUES(?,1)").run(input.invocationRef);
+      }
       const leaseExpiresAt = new Date(
         claimedAt.getTime() + input.timeoutMs + INVOCATION_CLEANUP_GRACE_MS
       ).toISOString();
@@ -871,10 +1009,11 @@ export class FederationRepository {
     }
     const row = this.db.prepare(
       `SELECT audit.*, claim.lease_expires_at,
-              binding.external_session_ref AS bound_external_session_ref
+              binding.external_session_ref AS bound_external_session_ref, results.result_json AS durable_result_json
        FROM agent_invocation_audit audit
        LEFT JOIN federation_session_invocation_claims claim
          ON claim.invocation_ref = audit.invocation_ref
+       LEFT JOIN federation_invocation_results results ON results.invocation_ref = audit.invocation_ref
        LEFT JOIN federation_session_bindings binding
          ON binding.product = audit.product
         AND binding.family_ref = audit.family_ref
@@ -924,7 +1063,8 @@ export class FederationRepository {
     const completedAt = String(row.completed_at ?? "");
     if (!validTimestamp(completedAt)) throw new Error("FEDERATION_AUDIT_INVALID_TRANSITION");
     if (row.status === "succeeded") {
-      const externalSessionRef = String(row.bound_external_session_ref ?? "");
+      const durable = row.durable_result_json ? JSON.parse(String(row.durable_result_json)) as AgentInvocationResultV1 : null;
+      const externalSessionRef = durable?.externalSessionRef ?? String(row.bound_external_session_ref ?? "");
       if (!hasRefPrefix(externalSessionRef, "external-session")) {
         throw new Error("FEDERATION_SESSION_UNBOUND");
       }
@@ -932,7 +1072,7 @@ export class FederationRepository {
         ...base,
         status: "succeeded",
         externalSessionRef,
-        completedAt,
+        completedAt: durable?.completedAt ?? completedAt,
         outputAvailable: false
       };
     }
@@ -955,6 +1095,7 @@ export class FederationRepository {
   finalizeInvocationSuccess(input: {
     invocationRef: string;
     externalSessionRef: string;
+    result?: AgentInvocationResultV1;
   }): InvocationAuditRecord {
     if (
       !hasRefPrefix(input.invocationRef, "invocation") ||
@@ -964,6 +1105,16 @@ export class FederationRepository {
     }
     const finalize = this.db.transaction(() => {
       const claim = this.requireInvocationClaim(input.invocationRef);
+      const durable = this.db.prepare("SELECT 1 FROM federation_invocation_results WHERE invocation_ref = ?").get(input.invocationRef);
+      if (durable) {
+        const audit = this.getInvocationAudit(input.invocationRef)!;
+        const result = input.result;
+        if (!result || result.status !== "succeeded" || result.invocationRef !== input.invocationRef ||
+            result.correlationRef !== audit.correlationRef || result.externalSessionRef !== input.externalSessionRef ||
+            result.protocolVersion !== 1 || typeof result.output !== "string" || !result.output.trim() || result.output.length > 12000 ||
+            !Number.isFinite(Date.parse(result.completedAt))) throw new Error("FEDERATION_RESULT_REQUIRED");
+        this.db.prepare("UPDATE federation_invocation_results SET result_json = ? WHERE invocation_ref = ?").run(JSON.stringify(result), input.invocationRef);
+      }
       const exact = this.db.prepare(
         `SELECT * FROM federation_session_bindings
          WHERE product = ? AND family_ref = ? AND person_ref = ?
@@ -1010,6 +1161,30 @@ export class FederationRepository {
       return this.getInvocationAudit(input.invocationRef)!;
     });
     return finalize.immediate();
+  }
+
+  /** Original accepted durable intent only; never reconstruct the private prompt. */
+  getScopedRecoverableInvocation(input: {
+    serviceRef:string;product:FederationServiceProduct;familyRef:string;personRef:string;
+    agentRef:string;localSessionRef:string;invocationRef:string;
+  }): InvocationAuditRecord | null {
+    const status=this.getScopedInvocationStatus(input);
+    if(!status||status.status!=="accepted")return null;
+    const durable=this.db.prepare("SELECT protocol_version,result_json FROM federation_invocation_results WHERE invocation_ref=?").get(input.invocationRef) as {protocol_version:number;result_json:string|null}|undefined;
+    if(!durable||durable.protocol_version!==1||durable.result_json!==null)return null;
+    const audit=this.getInvocationAudit(input.invocationRef),claim=this.getInvocationClaim(input.invocationRef);
+    if(!audit||!audit.requestSha256||audit.timeoutMs===null||!claim||claim.serviceRef!==input.serviceRef||claim.product!==input.product||claim.familyRef!==input.familyRef||claim.personRef!==input.personRef||claim.agentRef!==input.agentRef||claim.localSessionRef!==input.localSessionRef)return null;
+    return audit;
+  }
+
+  getScopedInvocationResult(input: {
+    serviceRef: string; product: FederationServiceProduct; familyRef: string; personRef: string;
+    agentRef: string; localSessionRef: string; invocationRef: string;
+  }): AgentInvocationResultV1 | null {
+    const status = this.getScopedInvocationStatus(input);
+    if (!status || status.status !== "succeeded") return null;
+    const row = this.db.prepare("SELECT result_json FROM federation_invocation_results WHERE invocation_ref = ? AND protocol_version = 1").get(input.invocationRef) as {result_json: string | null} | undefined;
+    return row?.result_json ? JSON.parse(row.result_json) as AgentInvocationResultV1 : null;
   }
 
   finalizeInvocationFailure(input: {

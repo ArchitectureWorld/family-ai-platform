@@ -191,7 +191,7 @@ function prepareOfflineDeleteJournal(database: Database.Database): void {
   }
 }
 
-function openExistingV15Database(
+function openExistingCurrentDatabase(
   path: string,
   hooks: FederationProvisionTestHooks
 ): ProtectedGatewayDatabase {
@@ -241,7 +241,7 @@ export function provisionFederationService(
 } {
   const input = parseArguments(argv);
   const token = readProtectedFederationCredential(input.credentialFile);
-  const protectedDatabase = openExistingV15Database(input.databasePath, hooks);
+  const protectedDatabase = openExistingCurrentDatabase(input.databasePath, hooks);
   const { database } = protectedDatabase;
   let committed = false;
   try {

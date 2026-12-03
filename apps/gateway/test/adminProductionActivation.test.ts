@@ -31,7 +31,7 @@ afterEach(async () => {
   }
 });
 
-async function fixture(label = "default") {
+async function fixture(label = "default", additionalAdminWebOrigin?: string) {
   const directory = mkdtempSync(join(tmpdir(), `family-production-admin-${label}-`));
   directories.push(directory);
   const configDir = join(directory, "config");
@@ -88,7 +88,8 @@ async function fixture(label = "default") {
     adminWebEnabled: true,
     productionAdminEntryPath: entryPath,
     productionAdminActivationPath: activationPath,
-    adminWebOrigin: origin
+    adminWebOrigin: origin,
+    ...(additionalAdminWebOrigin ? { additionalAdminWebOrigin } : {})
   });
   apps.push(app);
   return { directory, configDir, databasePath, entryPath, activationPath, app, body };
@@ -422,5 +423,94 @@ describe("production Admin Web activation", () => {
       payload: { code: activation.code }
     });
     expect(response.statusCode).toBe(401);
+  });
+});
+
+describe("additional private admin origin", () => {
+  const privateOrigin = "https://10.80.1.3:18444";
+  it("accepts only the configured origin with matching Host and same-origin fetch", async () => {
+    const { app, entryPath, activationPath } = await fixture("private", privateOrigin);
+    const activation = await createProductionAdminActivation({ adminEntryPath: entryPath, activationPath });
+    for (const headers of [
+      { origin: privateOrigin, host: "evil.example", "sec-fetch-site": "same-origin" },
+      { origin: privateOrigin, host: "10.80.1.3:18444", "sec-fetch-site": "cross-site" },
+      { origin: "https://10.80.1.4:18444", host: "10.80.1.3:18444", "sec-fetch-site": "same-origin" }
+    ]) {
+      expect((await app.inject({ method: "POST", url: "/api/v1/admin/activate", headers, payload: { code: activation.code } })).statusCode).toBe(401);
+      expect(existsSync(activationPath)).toBe(true);
+    }
+    const headers = { origin: privateOrigin, host: "10.80.1.3:18444", "sec-fetch-site": "same-origin" };
+    const response = await app.inject({ method: "POST", url: "/api/v1/admin/activate", headers, payload: { code: activation.code } });
+    expect(response.statusCode).toBe(200);
+    const cookie = (response.headers["set-cookie"] as string[]).map(value => value.split(";")[0]).join("; ");
+    expect((await app.inject({ method: "GET", url: "/api/v1/admin/members", headers: { host: "10.80.1.3:18444", cookie } })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: "/api/v1/admin/activate", headers, payload: { code: activation.code } })).statusCode).toBe(401);
+    expect((await app.inject({ method: "POST", url: "/api/v1/admin/logout", headers: { ...headers, cookie, "x-family-ai-web-request": "1" } })).statusCode).toBe(200);
+    expect((await app.inject({ method: "GET", url: "/api/v1/admin/members", headers: { host: "10.80.1.3:18444", cookie } })).statusCode).toBe(401);
+  });
+  it("keeps the primary origin available and does not implicitly allow the private origin", async () => {
+    const { app, entryPath, activationPath } = await fixture("not-enabled");
+    const activation = await createProductionAdminActivation({ adminEntryPath: entryPath, activationPath });
+    expect((await app.inject({ method: "POST", url: "/api/v1/admin/activate", headers: { origin: privateOrigin, host: "10.80.1.3:18444", "sec-fetch-site": "same-origin" }, payload: { code: activation.code } })).statusCode).toBe(401);
+    expect((await app.inject({ method: "POST", url: "/api/v1/admin/activate", headers: activationHeaders(), payload: { code: activation.code } })).statusCode).toBe(200);
+  });
+  it("writes an explicitly requested short-lived code without changing default lifetime", async () => {
+    const { app, entryPath, activationPath } = await fixture("ttl");
+    const activation = await createProductionAdminActivation({ adminEntryPath: entryPath, activationPath, ttlSeconds: 300, now: () => new Date(Date.now() - 360000) });
+    const record = JSON.parse(readFileSync(activationPath, "utf8"));
+    expect(record.version).toBe(1);
+    expect(Date.parse(record.expiresAt) - Date.parse(record.createdAt)).toBe(300000);
+    expect((await app.inject({ method: "POST", url: "/api/v1/admin/activate", headers: activationHeaders(), payload: { code: activation.code } })).statusCode).toBe(401);
+  });
+});
+
+describe('administrator password login', () => {
+  const credentials = { loginId: 'owner', password: 'synthetic-only-password-123', confirmPassword: 'synthetic-only-password-123' };
+  async function authenticated() {
+    const f = await fixture('password');
+    const activation = await createProductionAdminActivation({ adminEntryPath: f.entryPath, activationPath: f.activationPath });
+    const r = await f.app.inject({ method: 'POST', url: '/api/v1/admin/activate', headers: {...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1'}, payload: { code: activation.code } });
+    const cookie = (r.headers['set-cookie'] as string[]).map(x => x.split(';')[0]).join('; ');
+    return { ...f, cookie };
+  }
+  it('denies anonymous credential setup and cross-origin setup', async () => {
+    const f = await authenticated();
+    expect((await f.app.inject({method:'POST',url:'/api/v1/admin/account',headers:{...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1'},payload:credentials})).statusCode).toBe(401);
+    expect((await f.app.inject({method:'POST',url:'/api/v1/admin/account',headers:{...{...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1'},origin:'https://evil.example',cookie:f.cookie},payload:credentials})).statusCode).toBe(403);
+  });
+  it('sets credentials only from verified admin then logs in without activation', async () => {
+    const f = await authenticated();
+    const setup = await f.app.inject({method:'POST',url:'/api/v1/admin/account',headers:{...{...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1'},cookie:f.cookie},payload:credentials});
+    expect(setup.statusCode).toBe(201);
+    const login = await f.app.inject({method:'POST',url:'/api/v1/admin/login',headers:{...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1'},payload:{loginId:'OWNER',password:credentials.password}});
+    expect(login.statusCode).toBe(200);
+    expect(String(login.headers['set-cookie'])).toContain('HttpOnly');
+    const cookie = (login.headers['set-cookie'] as string[]).map(x=>x.split(';')[0]).join('; ');
+    expect((await f.app.inject({url:'/api/v1/admin/members',headers:{cookie}})).statusCode).toBe(200);
+    const db = openGatewayDatabase(f.databasePath, {intent:'test-create-or-existing',simulate:'gateway-existing'});
+    const account = db.prepare('SELECT * FROM admin_password_accounts').get() as Record<string, unknown>;
+    expect(JSON.stringify(account)).not.toContain(credentials.password);
+    expect(account.person_ref).toBe(f.body.owner.personRef);
+    db.close();
+  });
+  it('rejects confirmation mismatch and prevents overwriting an existing account', async () => {
+    const f = await authenticated();
+    const request = (payload:unknown)=>f.app.inject({method:'POST',url:'/api/v1/admin/account',headers:{...{...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1'},cookie:f.cookie},payload});
+    expect((await request({...credentials,confirmPassword:'mismatch'})).statusCode).toBe(400);
+    expect((await request(credentials)).statusCode).toBe(201);
+    expect((await request(credentials)).statusCode).toBe(409);
+  });
+  it('denies password login after the trusted administrator root is revoked', async () => {
+    const f=await authenticated();
+    await f.app.inject({method:'POST',url:'/api/v1/admin/account',headers:{...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1',cookie:f.cookie},payload:credentials});
+    const db=openGatewayDatabase(f.databasePath,{intent:'test-create-or-existing',simulate:'gateway-existing'});
+    db.prepare("UPDATE entry_sessions SET status='revoked' WHERE entry_session_ref=?").run(f.body.entries.admin.entrySessionRef);db.close();
+    expect((await f.app.inject({method:'POST',url:'/api/v1/admin/login',headers:{...activationHeaders(),host:'admin.example:8793'},payload:{loginId:'owner',password:credentials.password}})).statusCode).toBe(401);
+  });
+  it('persists global login throttling and rejects wrong passwords', async () => {
+    const f = await authenticated();
+    await f.app.inject({method:'POST',url:'/api/v1/admin/account',headers:{...{...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1'},cookie:f.cookie},payload:credentials});
+    for(let n=0;n<5;n++) expect((await f.app.inject({method:'POST',url:'/api/v1/admin/login',headers:{...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1'},payload:{loginId:'owner',password:'wrong-password-123'}})).statusCode).toBe(401);
+    expect((await f.app.inject({method:'POST',url:'/api/v1/admin/login',headers:{...activationHeaders(),host:'admin.example:8793','x-family-ai-web-request':'1'},payload:{loginId:'owner',password:credentials.password}})).statusCode).toBe(429);
   });
 });

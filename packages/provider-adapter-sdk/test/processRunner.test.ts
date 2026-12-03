@@ -170,6 +170,15 @@ describe("runControlledProcess", () => {
     expect(result).toMatchObject({ aborted: true, timedOut: false, exitCode: null });
   });
 
+  it("cancels identity-checked descendants which start independent process sessions",async()=>{
+    const {cwd,script}=await fixture(`import {spawn} from 'node:child_process';import {writeFileSync} from 'node:fs';const child=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{detached:true,stdio:'ignore'});writeFileSync(process.env.HOME+'/escaped.pid',String(child.pid));process.on('SIGTERM',()=>{});setInterval(()=>{},1000);`);
+    const abort=new AbortController();
+    const pending=runControlledProcess({executable:process.execPath,prefixArgs:[script],args:[],cwd,allowedEnvironment:environment(cwd),abortSignal:abort.signal,timeoutMs:5000,terminationGraceMs:30,maxStdoutBytes:1024,maxStderrBytes:1024});
+    const path=join(cwd,'escaped.pid');await expect.poll(()=>readFile(path,'utf8').then(Number,()=>0)).toBeGreaterThan(0);const pid=Number(await readFile(path,'utf8'));
+    abort.abort();expect((await pending).aborted).toBe(true);
+    const state=await readFile(`/proc/${pid}/stat`,'utf8').then(value=>value.slice(value.lastIndexOf(')')+2).split(' ')[0],()=>undefined);expect([undefined,'Z','X']).toContain(state);
+  });
+
   it("honors an immediate abort before spawning or exposing process data", async () => {
     const { cwd, script } = await fixture(`
       import { writeFile } from "node:fs/promises";
@@ -270,3 +279,9 @@ describe("runControlledProcess", () => {
     await expect(execution).rejects.not.toThrow(/nul|other|unexpected/);
   });
 });
+
+it('fences before internally terminating an output-overflow process',async()=>{
+ const {cwd,script}=await fixture(`process.stderr.write('x'.repeat(4096));setInterval(()=>{},1000);`);let fenced=0;
+ await expect(runControlledProcess({executable:process.execPath,args:[script],cwd,allowedEnvironment:environment(cwd),timeoutMs:10000,terminationGraceMs:10,maxStdoutBytes:1024,maxStderrBytes:16,onBeforeTerminate:()=>{fenced+=1;}})).rejects.toMatchObject({code:'STDERR_LIMIT_EXCEEDED'});
+ expect(fenced).toBe(1);
+},15000);

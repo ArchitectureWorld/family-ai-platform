@@ -201,7 +201,7 @@ async function runRaceCli(
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), "family-federation-bootstrap-"));
   databasePath = join(directory, "gateway.sqlite");
-  const database = openGatewayDatabase(databasePath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 15 });
+  const database = openGatewayDatabase(databasePath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 23 });
   database.close();
   credentialPath = writeCredential("canvas.credential", token);
 }, 30_000);
@@ -213,7 +213,19 @@ afterEach(() => {
 });
 
 describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () => {
-  it("provisions only an exact existing V15 database", () => {
+  it.each([16, 17, 18, 19, 20, 21, 22] as const)("rejects exact historical V%d without mutation until a controlled migration", (version) => {
+    const path = join(directory, `gateway-historical-v${version}.sqlite`);
+    const legacy = openGatewayDatabase(path, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: version });
+    legacy.close();
+    const before = databaseFilesystemSnapshot(path);
+    expectFixedFailure(runCli(argumentsFor({ database: path })), "FEDERATION_BOOTSTRAP_DATABASE_SCHEMA_INVALID");
+    expect(databaseFilesystemSnapshot(path)).toEqual(before);
+    const migrated = openGatewayDatabase(path, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing" });
+    migrated.close();
+    expect(runCli(argumentsFor({ database: path })).status).toBe(0);
+  });
+
+  it("provisions only an exact existing V23 database", () => {
     const v15Path = join(directory, "gateway-v15.sqlite");
     const database = openGatewayDatabase(v15Path, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing" });
     database.close();
@@ -223,7 +235,7 @@ describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () =
     expect(inspectServicesAt(v15Path)).toHaveLength(1);
   });
 
-  it("provisions Canvas from an existing V15 database without exposing credential material", () => {
+  it("provisions Canvas from an existing V23 database without exposing credential material", () => {
     const result = runDevPackageCli();
 
     expect(result.status, result.stderr).toBe(0);
@@ -469,7 +481,7 @@ describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () =
     const linkedParent = join(directory, "linked-parent");
     symlinkSync(realParent, linkedParent);
     const linkedDatabase = join(realParent, "gateway.sqlite");
-    const database = openGatewayDatabase(linkedDatabase, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 15 });
+    const database = openGatewayDatabase(linkedDatabase, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 23 });
     database.close();
 
     const result = runCli(argumentsFor({
@@ -507,7 +519,7 @@ describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () =
     async (targetStage, replacementKind) => {
       const originalPath = join(directory, `original-${targetStage}.sqlite`);
       const replacementPath = join(directory, `replacement-${targetStage}.sqlite`);
-      const replacement = openGatewayDatabase(replacementPath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 15 });
+      const replacement = openGatewayDatabase(replacementPath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 23 });
       replacement.close();
 
       const result = await runRaceCli(targetStage, () => {
@@ -597,7 +609,7 @@ describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () =
     expect(inspectServices()).toEqual([]);
   });
 
-  it("rejects a weak V15 lookalike with identical federation service columns", () => {
+  it("rejects a weak V23 lookalike with identical federation service columns", () => {
     const weak = new Database(databasePath, { fileMustExist: true });
     weak.pragma("foreign_keys = OFF");
     weak.exec(`DROP TABLE federation_services;
@@ -698,7 +710,7 @@ describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () =
     expect(inspectServices()).toEqual([]);
   });
 
-  it("rejects an altered V15 trigger with all protected tables unchanged", () => {
+  it("rejects an altered V23 trigger with all protected tables unchanged", () => {
     const hostile = new Database(databasePath, { fileMustExist: true });
     hostile.exec(`DROP TRIGGER person_federation_context_person_update;
       CREATE TRIGGER person_federation_context_person_update
@@ -726,7 +738,7 @@ describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () =
       `CREATE TRIGGER permissive_service_trigger AFTER INSERT ON federation_services
        BEGIN SELECT 1; END`
     ]
-  ])("rejects an extra permissive V15 %s object", (_kind, sql) => {
+  ])("rejects an extra permissive V23 %s object", (_kind, sql) => {
     const hostile = new Database(databasePath, { fileMustExist: true });
     hostile.exec(sql);
     hostile.close();
@@ -742,7 +754,7 @@ describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () =
     expect(inspectServices()).toEqual([]);
   });
 
-  it("rejects V15 when the required invocation scope index is absent", () => {
+  it("rejects V23 when the required invocation scope index is absent", () => {
     const weak = new Database(databasePath, { fileMustExist: true });
     weak.exec("DROP INDEX agent_invocation_audit_scope_idx");
     weak.close();
@@ -809,12 +821,12 @@ describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () =
   });
 
   it.each([10, 13])(
-    "accepts one exact V%d-to-V15 migration fingerprint and reopens it idempotently",
+    "accepts one exact V%d-to-V23 migration fingerprint and reopens it idempotently",
     (migrationLimit) => {
-      const migratedPath = join(directory, `gateway-v${migrationLimit}-to-v15.sqlite`);
+      const migratedPath = join(directory, `gateway-v${migrationLimit}-to-v20.sqlite`);
       const legacy = openGatewayDatabase(migratedPath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: migrationLimit as 10 | 13 });
       legacy.close();
-      const migrated = openGatewayDatabase(migratedPath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 15 });
+      const migrated = openGatewayDatabase(migratedPath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 23 });
       migrated.close();
       const args = argumentsFor({
         serviceRef: `service:canvas-v${migrationLimit}`,
@@ -822,7 +834,7 @@ describe("protected federation service bootstrap CLI", { timeout: 20_000 }, () =
       });
 
       const first = runCli(args);
-      const reopened = openGatewayDatabase(migratedPath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 15 });
+      const reopened = openGatewayDatabase(migratedPath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 23 });
       reopened.close();
       const replay = runCli(args);
 

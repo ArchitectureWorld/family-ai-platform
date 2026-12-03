@@ -1,10 +1,15 @@
+import {registerProjectTransferRoutes} from "./projectTransferRoutes.js";
+import type {ProjectTransferRepository} from "./projectTransferRepository.js";
+import type {AttachmentStorage} from "./attachmentStorage.js";
 import {
   agentInvocationRequestV1Schema,
   federationAgentListV1Schema,
   federationInvocationPostResponseV1Schema,
+  federationInvocationResponseV1Schema,
   federationInvocationStatusV1Schema,
   federationServiceStatusV1Schema
 } from "@family-ai/contracts";
+import { whoReadIntentRequestSchema, reviewIntentRequestSchema, workAuthorizationVerifyRequestSchema } from "@family-ai/contracts";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   EntrySessionAuthenticator,
@@ -147,6 +152,7 @@ export function registerFederationRoutes(
   input: {
     service: FederationService;
     entryAuthenticator: EntrySessionAuthenticator;
+    projectTransfers?: {repository:ProjectTransferRepository;storage:AttachmentStorage};
   }
 ): void {
   const authenticateService = (request: FastifyRequest) => {
@@ -176,12 +182,49 @@ export function registerFederationRoutes(
     }
     return {
       service,
+      audience: authentication.context.audience,
       actor: input.service.issueActorContext(
         service,
         credentials.entrySessionRef
       )
     };
   };
+
+  if(input.projectTransfers)registerProjectTransferRoutes(app,{...input.projectTransfers,authenticate:(request)=>{
+    const current=issueBrowserActor(request);
+    if(current.service.product!=='canvas'||current.service.serviceRef!=='service:canvas'||current.audience!=='personal')throw new GatewayDomainError('PROJECT_TRANSFER_FORBIDDEN',403,'permission',false,'当前项目转入内容不可访问。');
+    return current.actor;
+  }});
+
+  app.post("/api/v1/federation/who-read-intents", async (request, reply) => {
+    const {service, actor, audience} = issueBrowserActor(request);
+    if (service.product !== "canvas" || service.serviceRef !== "service:canvas" || audience !== "personal") {
+      throw new GatewayDomainError("WORK_AUTHORIZATION_INVALID",403,"permission",false,"当前个人图谱读取授权无效。");
+    }
+    const parsed = whoReadIntentRequestSchema.safeParse(request.body);
+    if (!parsed.success) invalidProbeRequest();
+    reply.header("Cache-Control","no-store");
+    return input.service.issueWhoReadAuthorization(actor.entrySessionRef,parsed.data);
+  });
+
+  app.post("/api/v1/federation/review-intents", async (request, reply) => {
+    const { service, actor } = issueBrowserActor(request);
+    if (service.product !== "canvas" || service.serviceRef !== "service:canvas") {
+      throw new GatewayDomainError("WORK_AUTHORIZATION_INVALID", 403, "permission", false, "当前工作授权无效。");
+    }
+    const parsed = reviewIntentRequestSchema.safeParse(request.body);
+    if (!parsed.success) invalidProbeRequest();
+    reply.header("Cache-Control", "no-store");
+    return input.service.issueReviewAuthorization(actor.entrySessionRef, parsed.data);
+  });
+
+  app.post("/api/v1/federation/work-authorizations/verify", async (request, reply) => {
+    const service = authenticateService(request);
+    const parsed = workAuthorizationVerifyRequestSchema.safeParse(request.body);
+    if (!parsed.success) invalidProbeRequest();
+    reply.header("Cache-Control", "no-store");
+    return input.service.verifyWorkAuthorization(service, parsed.data);
+  });
 
   app.get("/api/v1/federation/session", async (request, reply) => {
     const { service, actor } = issueBrowserActor(request);
@@ -238,7 +281,8 @@ export function registerFederationRoutes(
         "Agent 请求格式不正确。"
       );
     }
-    const { externalSessionRef, ...requiredRequest } = parsed.data;
+    const { externalSessionRef, resultPersistence, ...baseRequest } = parsed.data;
+    const requiredRequest = {...baseRequest, ...(resultPersistence === undefined ? {} : {resultPersistence})};
     return federationInvocationPostResponseV1Schema.parse(
       await input.service.invoke(
         service,
@@ -248,6 +292,32 @@ export function registerFederationRoutes(
       )
     );
   });
+
+  for(const operation of ["describe","checkpoint","restore"] as const) {
+    app.post(`/api/v1/federation/sessions/${operation}`,async(request)=>{
+      const service=authenticateService(request);
+      const body=request.body as Record<string,unknown>;
+      const keys=operation==="describe"?["externalSessionRef"]:operation==="checkpoint"?["externalSessionRef","historySha256"]:["externalSessionRef","historySha256","checkpointRef"];
+      if(!body || typeof body!=="object" || Object.keys(body).sort().join(",")!==keys.sort().join(",") || typeof body.externalSessionRef!=="string" || !/^external-session:[a-z0-9][a-z0-9._:-]{1,126}$/.test(body.externalSessionRef) || (operation!=="describe" && (typeof body.historySha256!=="string" || !/^[a-f0-9]{64}$/.test(body.historySha256))) || (operation==="restore" && (typeof body.checkpointRef!=="string" || !/^checkpoint:[a-f0-9-]{36}$/.test(body.checkpointRef)))) invalidProbeRequest();
+      return input.service.controlSession(service,operation,{
+        contextRef:scopedRefHeader(request,"x-family-ai-context-ref","actor-context"),agentRef:scopedRefHeader(request,"x-family-ai-agent-ref","agent"),localSessionRef:scopedRefHeader(request,"x-family-ai-local-session-ref","local-session"),externalSessionRef:body.externalSessionRef as string,...(operation==="describe"?{}:{historySha256:body.historySha256 as string}),...(operation==="restore"?{checkpointRef:body.checkpointRef as string}:{})
+      });
+    });
+  }
+
+  app.post<{ Params: { invocationRef: string } }>(
+    "/api/v1/federation/invocations/:invocationRef/cancel", async (request) => {
+      const service = authenticateService(request);
+      const invocationRef = request.params.invocationRef;
+      if (!/^invocation:[a-z0-9][a-z0-9._:-]{1,126}$/.test(invocationRef)) invalidProbeRequest();
+      return federationInvocationStatusV1Schema.parse(await input.service.cancelInvocation(service, {
+        invocationRef,
+        contextRef: scopedRefHeader(request,"x-family-ai-context-ref","actor-context"),
+        agentRef: scopedRefHeader(request,"x-family-ai-agent-ref","agent"),
+        localSessionRef: scopedRefHeader(request,"x-family-ai-local-session-ref","local-session")
+      }));
+    }
+  );
 
   app.get<{ Params: { invocationRef: string } }>(
     "/api/v1/federation/invocations/:invocationRef",
@@ -264,7 +334,7 @@ export function registerFederationRoutes(
         );
       }
       return federationInvocationStatusV1Schema.parse(
-        input.service.getInvocationStatus(service, {
+        await input.service.recoverInvocationStatus(service, {
           invocationRef,
           contextRef: scopedRefHeader(
             request,
@@ -285,4 +355,18 @@ export function registerFederationRoutes(
       );
     }
   );
+  app.get<{ Params: { invocationRef: string } }>(
+    "/api/v1/federation/invocations/:invocationRef/result", async (request) => {
+      const service = authenticateService(request);
+      const invocationRef = request.params.invocationRef;
+      if (!/^invocation:[a-z0-9][a-z0-9._:-]{1,126}$/.test(invocationRef)) invalidProbeRequest();
+      return federationInvocationResponseV1Schema.parse(await input.service.recoverInvocationResult(service, {
+        invocationRef,
+        contextRef: scopedRefHeader(request, "x-family-ai-context-ref", "actor-context"),
+        agentRef: scopedRefHeader(request, "x-family-ai-agent-ref", "agent"),
+        localSessionRef: scopedRefHeader(request, "x-family-ai-local-session-ref", "local-session")
+      }));
+    }
+  );
+
 }

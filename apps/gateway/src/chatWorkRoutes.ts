@@ -1,6 +1,15 @@
 import type { FastifyInstance } from "fastify";
 import {
   CHAT_WORK_PROTOCOL_VERSION,
+  PERSONAL_CHATS_PROTOCOL_VERSION,
+  createPersonalChatRequestSchema,
+  personalChatListQuerySchema,
+  personalChatOpenParamsSchema,
+  personalChatOpenQuerySchema,
+  personalChatResponseSchema,
+  personalChatListResponseSchema,
+  createWorkFromPersonalChatRequestSchema,
+  createWorkFromPersonalChatResponseSchema,
   createExecutionLinkRequestSchema,
   createExecutionLinkResponseSchema,
   createWorkConversationRequestSchema,
@@ -151,6 +160,30 @@ export function registerChatWorkRoutes(
     return input.executionLinks;
   };
 
+  app.post("/api/v1/personal-chats",async(request,reply)=>{
+    const context=requireEntryRequest(request,input.entryAuthenticator,"personal");
+    const command=parseRequest(createPersonalChatRequestSchema,request.body,"Chat 创建请求不正确。");
+    const chat=input.repository.createPersonalChat({personRef:context.person.personRef,agentRef:command.agentRef,commandKey:command.commandKey,title:command.title});
+    return reply.code(201).send(personalChatResponseSchema.parse({protocolVersion:PERSONAL_CHATS_PROTOCOL_VERSION,chat}));
+  });
+  app.get("/api/v1/personal-chats",async request=>{
+    const context=requireEntryRequest(request,input.entryAuthenticator,"personal");
+    const query=parseRequest(personalChatListQuerySchema,request.query,"Chat 查询参数不正确。");
+    return personalChatListResponseSchema.parse({protocolVersion:PERSONAL_CHATS_PROTOCOL_VERSION,...(query.agentRef?{agentRef:query.agentRef}:{}),scope:query.scope,...input.repository.listPersonalChats({personRef:context.person.personRef,...(query.agentRef?{agentRef:query.agentRef}:{}),limit:query.limit,...(query.beforeChatRef?{beforeChatRef:query.beforeChatRef}:{})})});
+  });
+  app.get("/api/v1/personal-chats/:chatRef",async request=>{
+    const context=requireEntryRequest(request,input.entryAuthenticator,"personal");
+    const params=parseRequest(personalChatOpenParamsSchema,request.params,"Chat 编号不正确。");
+    const query=parseRequest(personalChatOpenQuerySchema,request.query,"Chat 查询参数不正确。");
+    return personalChatResponseSchema.parse({protocolVersion:PERSONAL_CHATS_PROTOCOL_VERSION,chat:input.repository.getPersonalChat(context.person.personRef,query.agentRef,params.chatRef)});
+  });
+  app.post("/api/v1/personal-chats/:chatRef/work-conversions",async(request,reply)=>{
+    const context=requireEntryRequest(request,input.entryAuthenticator,"personal");
+    const params=parseRequest(personalChatOpenParamsSchema,request.params,"Chat 编号不正确。");
+    const command=parseRequest(createWorkFromPersonalChatRequestSchema,request.body,"Chat 转 Work 请求不正确。");
+    return reply.code(201).send(createWorkFromPersonalChatResponseSchema.parse({protocolVersion:PERSONAL_CHATS_PROTOCOL_VERSION,...input.repository.createWorkFromPersonalChat({...command,personRef:context.person.personRef,chatRef:params.chatRef})}));
+  });
+
   app.get("/api/v1/chat", async (request) => {
     const context = requireEntryRequest(request, input.entryAuthenticator, "personal");
     const query = parseRequest(
@@ -240,6 +273,7 @@ export function registerChatWorkRoutes(
       const link = await executionLinks().create({
         personRef: context.person.personRef,
         familyRef: context.family.familyRef,
+        entrySessionRef: context.entrySessionRef,
         agentRef,
         workConversationRef: params.workRef,
         command
@@ -301,6 +335,7 @@ export function registerChatWorkRoutes(
         link: await executionLinks().revoke({
           personRef: context.person.personRef,
           familyRef: context.family.familyRef,
+          entrySessionRef: context.entrySessionRef,
           agentRef,
           workConversationRef: params.workRef,
           linkRef: params.linkRef
@@ -378,6 +413,7 @@ export function registerChatWorkRoutes(
     );
     const result = input.repository.createWorkFromChat({
       personRef: context.person.personRef,
+      ...(command.commandKey === undefined ? {} : {commandKey:command.commandKey}),
       title: command.title,
       goal: command.goal,
       source: command.source,

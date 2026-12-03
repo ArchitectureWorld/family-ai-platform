@@ -52,7 +52,7 @@ function brokerResult(
     invocationRef: providerRequest.invocationRef,
     correlationRef: providerRequest.correlationRef,
     status: "succeeded",
-    output: "来自于途的回复",
+    output: "来自助理甲的回复",
     completedAt: "2026-08-28T12:00:01.000Z",
     externalSessionRef: "external-session:hermes-zzh-session-42",
     ...overrides
@@ -66,7 +66,7 @@ function healthDescriptor(
   return {
     protocolVersion: 1,
     agentRef,
-    displayName: agentRef === "agent:hermes-zzh" ? "于途" : "乔晶晶",
+    displayName: agentRef === "agent:hermes-zzh" ? "助理甲" : "助理乙",
     kind: "agent",
     runtime: "hermes-local",
     status,
@@ -174,6 +174,14 @@ describe("BrokerProviderAdapter", () => {
     expect(calls).toBe(0);
   });
 
+  it("keeps native Family owner scope stable across correlation IDs in the same conversation",async()=>{
+    const scopes:string[]=[];
+    const socketPath=await startUdsServer((request,response)=>{const chunks:Buffer[]=[];request.on("data",(chunk:Buffer)=>chunks.push(chunk));request.on("end",()=>{const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));scopes.push(body.actorContextRef);sendJson(response,200,brokerResult({invocationRef:body.invocationRef,correlationRef:body.correlationRef}));});});
+    await adapter(socketPath).invoke(providerRequest);
+    await adapter(socketPath).invoke({...providerRequest,invocationRef:"invocation:next-owner-scope",correlationRef:"correlation:next-owner-scope"});
+    expect(scopes).toEqual(["actor-context:broker-adapter-1","actor-context:broker-adapter-1"]);
+  });
+
   it("sends only the strict bounded Family projection in the UDS body", async () => {
     let capturedUrl = "";
     let capturedBody: unknown;
@@ -208,7 +216,7 @@ describe("BrokerProviderAdapter", () => {
       correlationRef: providerRequest.correlationRef,
       status: "succeeded",
       completedAt: "2026-08-28T12:00:01.000Z",
-      output: [{ type: "text", text: "来自于途的回复" }],
+      output: [{ type: "text", text: "来自助理甲的回复" }],
       externalSessionRef: "external-session:hermes-zzh-session-42"
     });
   });
@@ -483,7 +491,7 @@ describe("BrokerProviderAdapter", () => {
       });
     });
 
-    const result = await adapter(socketPath, { maxDeadlineMs: 30 })
+    const result = await adapter(socketPath, { maxDeadlineMs: 1000 })
       .invoke(providerRequest);
 
     expect(result).toMatchObject({
@@ -499,7 +507,7 @@ describe("BrokerProviderAdapter", () => {
       agents: [{
         protocolVersion: 1,
         agentRef: "agent:hermes-zzh",
-        displayName: "于途",
+        displayName: "助理甲",
         kind: "agent",
         runtime: "hermes-local",
         status: "available",
@@ -527,7 +535,7 @@ describe("BrokerProviderAdapter", () => {
       agents: [{
         protocolVersion: 1,
         agentRef: "agent:hermes-nsy",
-        displayName: "乔晶晶",
+        displayName: "助理乙",
         kind: "agent",
         runtime: "hermes-local",
         status: "available",
@@ -622,7 +630,35 @@ describe("BrokerProviderAdapter", () => {
 
     await expect(broker.health()).resolves.toMatchObject({ status: "online" });
 
-    rawBody = `{"status":"degraded","agents":[{"protocolVersion":1,"agentRef":"agent:hermes-zzh","displayName":"于途","kind":"agent","runtime":"hermes-local","status":"unavailable","status":"available","capabilities":["chat"],"system":false,"observedAt":"2026-08-28T12:00:00.000Z"}]}`;
+    rawBody = `{"status":"degraded","agents":[{"protocolVersion":1,"agentRef":"agent:hermes-zzh","displayName":"助理甲","kind":"agent","runtime":"hermes-local","status":"unavailable","status":"available","capabilities":["chat"],"system":false,"observedAt":"2026-08-28T12:00:00.000Z"}]}`;
     await expect(broker.health()).resolves.toMatchObject({ status: "offline" });
   });
+});
+
+it('clamps the transmitted total budget and emits only opaque diagnostic metadata',async()=>{
+ let sent:AgentInvocationRequestV1|undefined;const logs:any[]=[];
+ const socketPath=await startUdsServer((request,response)=>{let body='';request.on('data',x=>body+=x);request.on('end',()=>{sent=JSON.parse(body);sendJson(response,200,brokerResult());});});
+ const adapter=new BrokerProviderAdapter({socketPath,targetAgentRef:'agent:hermes-zzh',providerProfileRef:providerRequest.providerProfileRef,maxDeadlineMs:1000,logger:e=>logs.push(e)});
+ expect((await adapter.invoke(providerRequest)).status).toBe('succeeded');expect(sent!.timeoutMs).toBe(1000);expect(logs.map(e=>e.event)).toEqual(['broker_dispatch','broker_response']);expect(logs[0].budgetMs).toBe(1000);expect(logs[0].traceId).toBe(logs[1].traceId);expect(JSON.stringify(logs)).not.toMatch(/PRIVATE_PROMPT|token=|invocation:|correlation:|external-session:|conversation:/);
+ const throwing=new BrokerProviderAdapter({socketPath,targetAgentRef:'agent:hermes-zzh',providerProfileRef:providerRequest.providerProfileRef,logger:()=>{throw Error('synthetic diagnostic failure');}});expect((await throwing.invoke(providerRequest)).status).toBe('succeeded');
+});
+
+it("rejects invocation caps below the protocol minimum", () => {
+ for (const maxDeadlineMs of [30, 500, 999]) {
+  expect(() => adapter("/tmp/unused-budget.sock", { maxDeadlineMs })).toThrow("INVALID_BROKER_INVOCATION_DEADLINE");
+ }
+});
+
+it('sends private durable hash and recovers exact completed original without invoking',async()=>{
+ const calls:string[]=[];const result=brokerResult({invocationRef:federatedRequest.invocationRef,correlationRef:federatedRequest.correlationRef});
+ const socket=await startUdsServer((req,res)=>{calls.push(req.url!);if(req.url==='/v1/invocations'){expect(req.headers['x-broker-durable-request-sha256']).toBe('a'.repeat(64));}res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(result));});
+ const a=adapter(socket);await a.invokeFederated({...federatedRequest,resultPersistence:'durable-v1'},undefined,{requestSha256:'a'.repeat(64)});
+ const {prompt,...base}=federatedRequest;expect(await a.recoverFederated({...base,requestSha256:'a'.repeat(64)})).toEqual(result);expect(calls).toEqual(['/v1/invocations','/v1/invocations/recover']);
+});
+it('maps unknown recovery to null and rejects mismatched exact results',async()=>{
+ let unknown=true;const socket=await startUdsServer((_req,res)=>{if(unknown){res.writeHead(204);res.end();}else{res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(brokerResult()));}});const {prompt,...base}=federatedRequest;const query={...base,requestSha256:'a'.repeat(64)};expect(await adapter(socket).recoverFederated(query)).toBeNull();unknown=false;await expect(adapter(socket).recoverFederated(query)).rejects.toMatchObject({code:'BROKER_FEDERATION_RESPONSE_INVALID'});
+});
+it('freezes recovery to the same clamped transmitted execution budget',async()=>{
+ const budgets:number[]=[];const socket=await startUdsServer(async(req,res)=>{let input='';for await(const chunk of req)input+=String(chunk);budgets.push(JSON.parse(input).timeoutMs);if(req.url?.endsWith('/recover')){res.writeHead(204);res.end();}else{res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(brokerResult({invocationRef:federatedRequest.invocationRef,correlationRef:federatedRequest.correlationRef})));}});
+ const a=adapter(socket,{maxDeadlineMs:1000});await a.invokeFederated({...federatedRequest,resultPersistence:'durable-v1'},undefined,{requestSha256:'a'.repeat(64)});const {prompt,...base}=federatedRequest;await a.recoverFederated({...base,requestSha256:'a'.repeat(64)});expect(budgets).toEqual([1000,1000]);
 });

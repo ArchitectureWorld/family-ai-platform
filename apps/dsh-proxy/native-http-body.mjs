@@ -1,0 +1,1 @@
+export async function readAdmissionBody(request){const chunks=[];let size=0;for await(const chunk of request){const bytes=Buffer.from(chunk);size+=bytes.length;if(size>32768)throw Error('DSH_PRIVATE_ADMISSION_DENIED');chunks.push(bytes);}return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));}

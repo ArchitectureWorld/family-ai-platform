@@ -168,6 +168,10 @@ def command_role(command: list[str], database: str) -> str:
             "dist/migrate.js": "migrate",
             "apps/gateway/dist/provisionFederationService.js": "provision",
             "dist/provisionFederationService.js": "provision",
+            "apps/gateway/dist/configureDshCentralModelsCli.js": "provision",
+            "dist/configureDshCentralModelsCli.js": "provision",
+            "apps/gateway/dist/provisionDshMemberCli.js": "provision",
+            "dist/provisionDshMemberCli.js": "provision",
             "apps/gateway/dist/adminOperatorCli.js": "provision",
             "dist/adminOperatorCli.js": "provision",
             "apps/gateway/dist/recoverGatewayDatabase.js": "recovery",
@@ -181,6 +185,77 @@ def command_role(command: list[str], database: str) -> str:
         fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
     if role == "gateway":
         if arguments:
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        return role
+    if command[1] in {"apps/gateway/dist/configureDshCentralModelsCli.js", "dist/configureDshCentralModelsCli.js"}:
+        # Dedicated central-model metadata command. No arbitrary target, role,
+        # endpoint, credential or member identity may enter through this parser.
+        pairs: dict[str, str] = {}
+        people: list[str] = []
+        apply = False
+        enabled = None
+        index = 0
+        while index < len(arguments):
+            flag = arguments[index]
+            index += 1
+            if flag == "--apply":
+                if apply:
+                    fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+                apply = True
+                continue
+            if flag in {"--enable", "--disable"}:
+                if enabled is not None:
+                    fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+                enabled = flag == "--enable"
+                continue
+            if flag not in {"--database", "--runtime-config", "--expected-revision", "--person-ref"} or index >= len(arguments):
+                fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+            value = arguments[index]
+            index += 1
+            if not value or value.startswith("--"):
+                fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+            if flag == "--person-ref":
+                if len(people) >= 256 or value in people or re.fullmatch(r"person:[a-z0-9][a-z0-9._:-]{0,126}", value) is None:
+                    fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+                people.append(value)
+            else:
+                if flag in pairs:
+                    fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+                pairs[flag] = value
+        if enabled is None or set(pairs) != {"--database", "--runtime-config", "--expected-revision"} or pairs["--database"] != database:
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        path = pairs["--runtime-config"]
+        if not os.path.isabs(path) or os.path.normpath(path) != path:
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        revision = pairs["--expected-revision"]
+        if re.fullmatch(r"0|[1-9][0-9]{0,15}", revision) is None or int(revision) > 9007199254740991:
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        return role
+    if command[1] in {"apps/gateway/dist/provisionDshMemberCli.js", "dist/provisionDshMemberCli.js"}:
+        # DSH has a distinct flag contract; never fall through to Federation's
+        # credential provisioning arguments. --apply is the sole valueless flag.
+        if arguments.count("--apply") > 1:
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        dsh_arguments = list(arguments)
+        if "--apply" in dsh_arguments:
+            dsh_arguments.remove("--apply")
+        if len(dsh_arguments) != 8:
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        dsh_pairs: dict[str, str] = {}
+        for index in range(0, len(dsh_arguments), 2):
+            flag, value = dsh_arguments[index], dsh_arguments[index + 1]
+            if flag in dsh_pairs or value.startswith("--"):
+                fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+            dsh_pairs[flag] = value
+        if set(dsh_pairs) != {"--database", "--directory-file", "--agent-ref", "--service-ref"}:
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        if dsh_pairs["--database"] != database:
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        if not os.path.isabs(dsh_pairs["--directory-file"]):
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        if re.fullmatch(r"agent:dsh-[a-z0-9][a-z0-9._:-]{0,110}", dsh_pairs["--agent-ref"]) is None:
+            fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
+        if re.fullmatch(r"service:[a-z0-9][a-z0-9._:-]{1,126}", dsh_pairs["--service-ref"]) is None:
             fail("GATEWAY_DATABASE_LOCK_ARGUMENTS_INVALID")
         return role
     if len(arguments) % 2 != 0:

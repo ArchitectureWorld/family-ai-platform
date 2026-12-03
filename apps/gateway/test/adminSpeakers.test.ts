@@ -14,23 +14,43 @@ const snapshot = () => ({ protocolVersion: 1, sourceState: "ready", sampledAt: n
   runtimeUpdatedAt: now.toISOString(), firmware: "V4", volumePercent: 45,
   capabilities: { wifi: true, aec: false, duplex: false }, problemCode: null
 }] });
-class Element {
+class Element extends EventTarget {
   children: Element[] = [];
   ownText = "";
   className = "";
   attributes = new Map<string, string>();
-  constructor(readonly tagName: string) {}
+  hidden = false;
+  disabled = false;
+  parentElement: Element | null = null;
+  constructor(readonly tagName: string) { super(); }
+  getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+  querySelector(selector: string): Element | null { return this.querySelectorAll(selector)[0] ?? null; }
+  querySelectorAll(selector: string): Element[] {
+    const match = selector.match(/^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/u);
+    const result: Element[] = [];
+    const visit = (node: Element) => {
+      for (const child of node.children) {
+        if (match ? (match[2] === undefined ? child.attributes.has(match[1]!) : child.getAttribute(match[1]!) === match[2]) : child.tagName === selector) result.push(child);
+        visit(child);
+      }
+    };
+    visit(this); return result;
+  }
+  contains(node: Element | null): boolean { return node === this || this.children.some(child => child.contains(node)); }
+  focus() { if (!this.disabled && !this.hidden) documentRef.activeElement = this; }
+  click() { if (!this.disabled) { this.focus(); this.dispatchEvent(new Event("click")); } }
   set textContent(value: string) { this.ownText = value; this.children = []; }
   get textContent(): string { return this.ownText + this.children.map(child => child.textContent).join(" "); }
   setAttribute(name: string, value: string) { this.attributes.set(name, value); }
-  append(...nodes: Element[]) { this.children.push(...nodes); }
-  replaceChildren(...nodes: Element[]) { this.children = nodes; this.ownText = ""; }
+  append(...nodes: Element[]) { for (const node of nodes) { node.parentElement = this; this.children.push(node); } }
+  replaceChildren(...nodes: Element[]) { for (const child of this.children) child.parentElement = null; this.children = []; this.append(...nodes); this.ownText = ""; }
 }
-const documentRef = { createElement: (tag: string) => new Element(tag) };
+const documentRef = { activeElement: null as Element | null, createElement: (tag: string) => new Element(tag) };
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
 const temporaryDirectories: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
+  documentRef.activeElement = null;
   for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -52,9 +72,87 @@ describe("speaker API and devices page", () => {
     const monitor = createSpeakerMonitor({ root, api: { speakers: async () => snapshot() }, documentRef, now: () => now });
     await monitor.ready;
     for (const text of ["USB 已插入", "Wi-Fi 已连接", "正在聆听", "V4", "45%", "无 AEC", "半双工", "客厅", "2026"]) expect(root.textContent).toContain(text);
-    expect(root.children.some(child => child.tagName === "button")).toBe(false);
+    expect(root.querySelector('[data-speaker-details="112233aabbcc"]')?.hidden).toBe(true);
+    expect(root.querySelector('[data-speaker-toggle="112233aabbcc"]')?.tagName).toBe("button");
     monitor.destroy();
     expect(root.textContent).toBe("");
+  });
+
+  it("keeps device details collapsed by default and expands independently only on click", async () => {
+    const { createSpeakerMonitor } = await import(moduleUrl);
+    vi.useFakeTimers();
+    const root = new Element("section");
+    const value = snapshot();
+    value.speakers.push({ ...value.speakers[0]!, speakerId: "aabbcc112233", displayName: "卧室 DIY", linkState: "disconnected" });
+    const monitor = createSpeakerMonitor({ root, documentRef, api: { speakers: async () => value }, now: () => now });
+    await monitor.ready;
+    const toggle = root.querySelector('[data-speaker-toggle="112233aabbcc"]');
+    const panel = root.querySelector('[data-speaker-details="112233aabbcc"]');
+    expect(toggle?.tagName).toBe("button");
+    expect(toggle?.textContent).toContain("客厅 DIY");
+    expect(toggle?.querySelector("[data-status-dot]")?.getAttribute("data-status-dot")).toBe("working");
+    expect(root.querySelector('[data-speaker-toggle="aabbcc112233"]')?.querySelector("[data-status-dot]")?.getAttribute("aria-label")).toBe("离线");
+    expect(toggle?.getAttribute("aria-controls")).toBe("speaker-details-112233aabbcc");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(panel?.hidden).toBe(true);
+    toggle?.dispatchEvent(new Event("mouseenter"));
+    expect(panel?.hidden).toBe(true);
+    toggle?.click();
+    expect(root.querySelector('[data-speaker-details="112233aabbcc"]')?.hidden).toBe(false);
+    expect(root.querySelector('[data-speaker-toggle="112233aabbcc"]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(root.querySelector('[data-speaker-details="aabbcc112233"]')?.hidden).toBe(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(root.querySelector('[data-speaker-details="112233aabbcc"]')?.hidden).toBe(false);
+    expect(root.querySelector('[data-speaker-details="aabbcc112233"]')?.hidden).toBe(true);
+    expect(documentRef.activeElement).toBe(root.querySelector('[data-speaker-toggle="112233aabbcc"]'));
+    root.querySelector('[data-speaker-toggle="112233aabbcc"]')?.click();
+    expect(root.querySelector('[data-speaker-details="112233aabbcc"]')?.hidden).toBe(true);
+    monitor.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ["listening", "connected", null, 0, "working"],
+    ["processing", "connected", null, 0, "working"],
+    ["speaking", "connected", null, 0, "working"],
+    ["waiting_for_wake", "connected", null, 0, "idle"],
+    ["stopped", "disconnected", null, 0, "offline"],
+    ["unknown", "unknown", null, 0, "offline"],
+    ["listening", "connected", "identity_mismatch", 0, "error"],
+    ["processing", "connected", "upstream_unavailable", 0, "error"],
+    ["reconnecting", "disconnected", "disconnected", 0, "offline"],
+    ["stopped", "disconnected", "service_stopped", 0, "offline"],
+    ["unknown", "unknown", "telemetry_stale", 0, "offline"],
+    ["unknown", "unknown", "telemetry_unavailable", 0, "offline"],
+    ["listening", "connected", "identity_mismatch", 30001, "offline"]
+  ])("projects device %s/%s problem %s age %i as %s", async (phase, linkState, problemCode, age, state) => {
+    const { createSpeakerMonitor } = await import(moduleUrl);
+    vi.useFakeTimers();
+    const value = snapshot();
+    Object.assign(value.speakers[0]!, { phase, linkState, problemCode });
+    const root = new Element("section");
+    const monitor = createSpeakerMonitor({ root, documentRef, api: { speakers: async () => value }, now: () => new Date(now.getTime() + Number(age)) });
+    await monitor.ready;
+    const dot = root.querySelector('[data-speaker-toggle="112233aabbcc"]')?.querySelector("[data-status-dot]");
+    expect(dot?.getAttribute("data-status-dot")).toBe(state);
+    expect(dot?.getAttribute("aria-label")).toBeTruthy();
+    expect(dot?.getAttribute("title")).toBe(dot?.getAttribute("aria-label"));
+    expect(root.querySelector('[data-speaker-details="112233aabbcc"]')?.hidden).toBe(true);
+    monitor.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps untouched details collapsed across automatic refresh", async () => {
+    const { createSpeakerMonitor } = await import(moduleUrl);
+    vi.useFakeTimers();
+    const root = new Element("section");
+    const monitor = createSpeakerMonitor({ root, documentRef, api: { speakers: async () => snapshot() }, now: () => now });
+    await monitor.ready;
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(root.querySelector('[data-speaker-details="112233aabbcc"]')?.hidden).toBe(true);
+    expect(root.querySelector('[data-speaker-toggle="112233aabbcc"]')?.getAttribute("aria-expanded")).toBe("false");
+    monitor.destroy();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("refreshes every five seconds and never overlaps or keeps green data after TTL while a request hangs", async () => {
@@ -72,6 +170,7 @@ describe("speaker API and devices page", () => {
     await vi.advanceTimersByTimeAsync(30000);
     expect(calls).toBe(2);
     expect(root.textContent).toContain("采集已过期");
+    expect(root.querySelector('[data-speaker-toggle="112233aabbcc"]')?.querySelector("[data-status-dot]")?.getAttribute("aria-label")).toBe("状态未知");
     expect(root.textContent).not.toContain("Wi-Fi 已连接");
     expect(root.textContent).not.toContain("正在聆听");
     monitor.destroy();

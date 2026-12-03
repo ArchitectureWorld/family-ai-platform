@@ -28,7 +28,7 @@ import {
   requireInheritedGatewayDatabaseLock,
   type GatewayDatabaseLockLease
 } from "./databaseLock.js";
-import { validateImmutableGatewayV15Database } from "./databaseSecurity.js";
+import { validateImmutableGatewayV21Database, validateImmutableGatewayRecoveryDatabase } from "./databaseSecurity.js";
 import { renameGatewayRecoveryNoReplace } from "./databaseRecoveryRuntime.js";
 
 const claimedRecoveryLockBrand: unique symbol = Symbol("claimedRecoveryLock");
@@ -486,7 +486,7 @@ export interface GatewayRecoveryDependencies {
   readonly randomBytes16: () => Uint8Array;
   readonly now: () => Date;
   readonly renameNoReplace: (input: GatewayRecoveryRename) => void;
-  readonly validateImmutableV15: typeof validateImmutableGatewayV15Database;
+  readonly validateImmutableV21: typeof validateImmutableGatewayV21Database;
   readonly fault: null | ((boundary: string) => void);
 }
 
@@ -571,7 +571,7 @@ export function runGatewayRecovery(input: GatewayRecoveryCommand): GatewayRecove
       randomBytes16: () => randomBytes(16),
       now: () => new Date(),
       renameNoReplace: (paths) => renameGatewayRecoveryNoReplace(dirname(databasePath), paths),
-      validateImmutableV15: validateImmutableGatewayV15Database,
+      validateImmutableV21: validateImmutableGatewayRecoveryDatabase,
       fault: null
     });
   } finally {
@@ -2426,7 +2426,7 @@ const validateImmutable = (
   try {
     const parent = fstatSync(parentProofFd, { bigint: true });
     const database = fstatSync(databaseProofFd, { bigint: true });
-    dependencies.validateImmutableV15({
+    dependencies.validateImmutableV21({
       databasePath,
       parentProofFd,
       databaseProofFd,

@@ -5,6 +5,8 @@ import test from "node:test";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
+// Current-health plus recovered synthetic DSH fixture database opens.
+// Production/script forbidden intent counts remain zero.
 test("reports exact Gateway caller and forbidden production/script counts", () => {
   const result = spawnSync(process.execPath, [
     "scripts/check-database-open-intents.mjs"
@@ -17,7 +19,7 @@ test("reports exact Gateway caller and forbidden production/script counts", () =
   assert.equal(result.stderr, "");
   assert.equal(
     result.stdout,
-    "DATABASE_OPEN_INTENTS_OK callerFiles=51 callSites=125 "
+    "DATABASE_OPEN_INTENTS_OK callerFiles=67 callSites=185 "
       + "productionTestIntentCalls=0 scriptDirectCalls=0\n"
   );
 });

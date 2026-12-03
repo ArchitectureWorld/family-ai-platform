@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@family-ai/contracts": "0.1.0",
-    "@family-ai/provider-adapter-sdk": "0.1.0"
+    "@family-ai/provider-adapter-sdk": "0.1.0",
+    "ws": "8.23.0"
   }
 }

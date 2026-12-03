@@ -154,6 +154,17 @@ describe("protected operator recovery", () => {
     expect(active.stdout.trim()).toMatch(/^[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$/u);
     expect(existsSync(output)).toBe(true);
 
+    const temporaryOutput = join(directory, "short-lived-code.json");
+    const temporary = spawnSync(process.execPath, [script, "--database", databasePath, "--entry", entryPath, "--output", temporaryOutput, "--ttl-seconds", "300"], { encoding: "utf8" });
+    expect(temporary.status).toBe(0);
+    const record = JSON.parse(readFileSync(temporaryOutput, "utf8"));
+    expect(record.version).toBe(1);
+    expect(Date.parse(record.expiresAt) - Date.parse(record.createdAt)).toBe(300000);
+    const invalidOutput = join(directory, "invalid-ttl.json");
+    const invalid = spawnSync(process.execPath, [script, "--database", databasePath, "--entry", entryPath, "--output", invalidOutput, "--ttl-seconds", "301"], { encoding: "utf8" });
+    expect(invalid.status).toBe(1);
+    expect(invalid.stdout).toBe("");
+    expect(existsSync(invalidOutput)).toBe(false);
     db.prepare("UPDATE entry_sessions SET status = 'expired' WHERE entry_session_ref = ?")
       .run(root.entrySessionRef);
     const expiredOutput = join(directory, "expired-code.json");

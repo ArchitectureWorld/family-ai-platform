@@ -525,7 +525,7 @@ test("rootful containers and host contend on one lock inode across bind aliases 
     assert.equal(docker(["wait", second]).status, 0);
     const afterKill = authorizedHost(hostProbePath);
     assert.equal(afterKill.status, 0, afterKill.stderr);
-    assert.equal(afterKill.stdout, '{"schemaVersion":15,"quickCheck":"ok","foreignKeyViolations":0}\n');
+    assert.equal(afterKill.stdout, '{"schemaVersion":20,"quickCheck":"ok","foreignKeyViolations":0}\n');
 
     assertProtectedFile(directory, ".family-ai-gateway.lock");
     assertProtectedFile(directory, "gateway.sqlite");
@@ -582,7 +582,7 @@ test("exact built image runs real roles with one immutable loser boundary", {
       "node", "apps/gateway/dist/migrate.js", "--database", "/data/gateway.sqlite"
     ], { timeout: 30_000 });
     assert.equal(migrate.status, 0, migrate.stderr);
-    assert.equal(migrate.stdout, '{"schemaVersion":15,"quickCheck":"ok","foreignKeyViolations":0}\n');
+    assert.equal(migrate.stdout, '{"schemaVersion":20,"quickCheck":"ok","foreignKeyViolations":0}\n');
     assertProtectedFile(directory, "gateway.sqlite");
     assertProtectedFile(directory, ".family-ai-gateway.lock");
     assertProtectedFile(directory, "canvas.credential");
@@ -641,7 +641,7 @@ test("exact built image runs real roles with one immutable loser boundary", {
     assert.equal(docker(["wait", second]).status, 0);
     const afterKill = authorizedHost(hostProbePath);
     assert.equal(afterKill.status, 0, afterKill.stderr);
-    assert.equal(afterKill.stdout, '{"schemaVersion":15,"quickCheck":"ok","foreignKeyViolations":0}\n');
+    assert.equal(afterKill.stdout, '{"schemaVersion":20,"quickCheck":"ok","foreignKeyViolations":0}\n');
   } finally {
     cleanup();
   }

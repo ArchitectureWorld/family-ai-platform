@@ -1,0 +1,43 @@
+import { pathToFileURL, fileURLToPath } from "node:url";
+import { afterEach, expect, it, vi } from "vitest";
+const url = pathToFileURL(fileURLToPath(new URL("../admin-public/admin-agents.js", import.meta.url))).href;
+afterEach(() => vi.useRealTimers());
+it("refreshes only count labels, preserves last count on failure, and stops on auth failure", async () => {
+  vi.useFakeTimers();
+  const { createMemberCountRefresh } = await import(url);
+  const label = { textContent: "成人 · 0 个已配对个人终端", getAttribute: (key: string) => key === "data-member-device-count" ? "person:test" : "成人" };
+  const root = { querySelectorAll: () => [label] };
+  let outcome = "success";
+  const api = { members: vi.fn(async () => {
+    if (outcome !== "success") throw Object.assign(new Error("private"), { status: outcome === "auth" ? 401 : 503 });
+    return { members: [{ personRef: "person:test", activePersonalDeviceCount: 1 }] };
+  }) };
+  const onError = vi.fn(); const onAuthenticationError = vi.fn();
+  const monitor = createMemberCountRefresh({ root, api, onError, onAuthenticationError });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(label.textContent).toBe("成人 · 1 个已配对个人终端");
+  outcome = "failed";
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(label.textContent).toBe("成人 · 1 个已配对个人终端");
+  expect(onError).toHaveBeenCalled();
+  outcome = "auth";
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(onAuthenticationError).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+  monitor.destroy();
+});
+it("deduplicates pending reads and ignores a late result after destruction", async () => {
+  vi.useFakeTimers();
+  const { createMemberCountRefresh } = await import(url);
+  const label = { textContent: "unchanged", getAttribute: () => "person:test" };
+  let resolve!: (value: unknown) => void;
+  const api = { members: vi.fn(() => new Promise(done => { resolve = done; })) };
+  const monitor = createMemberCountRefresh({ root: { querySelectorAll: () => [label] }, api });
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(api.members).toHaveBeenCalledTimes(1);
+  monitor.destroy();
+  resolve({ members: [{ personRef: "person:test", activePersonalDeviceCount: 9 }] });
+  await Promise.resolve();
+  expect(label.textContent).toBe("unchanged");
+  expect(vi.getTimerCount()).toBe(0);
+});

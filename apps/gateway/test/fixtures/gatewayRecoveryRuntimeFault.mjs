@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { requireInheritedGatewayDatabaseLock } from "../../dist/databaseLock.js";
 import { createClaimedRecoveryLockLeaseForTest, runGatewayRecoveryWithLease } from "../../dist/databaseRecovery.js";
 import { renameGatewayRecoveryNoReplace } from "../../dist/databaseRecoveryRuntime.js";
-import { validateImmutableGatewayV15Database } from "../../dist/databaseSecurity.js";
+import { validateImmutableGatewayRecoveryDatabase } from "../../dist/databaseSecurity.js";
 
 const [databasePath, action, operationId, target, faultKind] = process.argv.slice(2);
 const inherited = requireInheritedGatewayDatabaseLock({ role: "recovery", databasePath });
@@ -15,7 +15,7 @@ try {
     randomBytes16: () => Uint8Array.from({ length: 16 }, (_, i) => i),
     now: () => new Date(),
     renameNoReplace: paths => renameGatewayRecoveryNoReplace(dirname(databasePath), paths),
-    validateImmutableV15: validateImmutableGatewayV15Database,
+    validateImmutableV21: validateImmutableGatewayRecoveryDatabase,
     fault: boundary => {
       if (boundary === target) process.kill(process.pid, "SIGKILL");
       if (faultKind === "candidate" && boundary === "candidate-before-open") throw new Error("CANDIDATE_INVALID");

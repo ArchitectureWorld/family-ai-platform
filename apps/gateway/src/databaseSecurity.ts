@@ -31,7 +31,7 @@ export type GatewayDatabaseOpenRequest =
   | {
       intent: "test-create-or-existing";
       simulate: "migrate-create-or-existing";
-      migrationLimit?: 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15;
+      migrationLimit?: 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23;
     };
 
 export type DatabaseSecurityCheckpoint =
@@ -55,7 +55,7 @@ export interface SecureDatabaseFile {
   database: Database.Database;
   intent: GatewayDatabaseIntent;
   effectiveIntent: Exclude<GatewayDatabaseIntent, "test-create-or-existing">;
-  migrationLimit: 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15;
+  migrationLimit: 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23;
   assertBound: () => void;
   close: () => void;
 }
@@ -112,19 +112,19 @@ function exactKeys(value: object, expected: readonly string[]): boolean {
 function resolveRequest(request: GatewayDatabaseOpenRequest): {
   publicIntent: GatewayDatabaseIntent;
   effectiveIntent: Exclude<GatewayDatabaseIntent, "test-create-or-existing">;
-  migrationLimit: 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15;
+  migrationLimit: 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23;
 } {
   if (request.intent === "gateway-existing") {
     if (!exactKeys(request, ["intent"])) fail("GATEWAY_DATABASE_INTENT_INVALID");
-    return { publicIntent: request.intent, effectiveIntent: request.intent, migrationLimit: 15 };
+    return { publicIntent: request.intent, effectiveIntent: request.intent, migrationLimit: 23 };
   }
   if (request.intent === "migrate-create-or-existing") {
     if (!exactKeys(request, ["intent"])) fail("GATEWAY_DATABASE_INTENT_INVALID");
-    return { publicIntent: request.intent, effectiveIntent: request.intent, migrationLimit: 15 };
+    return { publicIntent: request.intent, effectiveIntent: request.intent, migrationLimit: 23 };
   }
   if (request.intent === "provision-existing") {
     if (!exactKeys(request, ["intent"])) fail("GATEWAY_DATABASE_INTENT_INVALID");
-    return { publicIntent: request.intent, effectiveIntent: request.intent, migrationLimit: 15 };
+    return { publicIntent: request.intent, effectiveIntent: request.intent, migrationLimit: 23 };
   }
   if (request.intent !== "test-create-or-existing") {
     return fail("GATEWAY_DATABASE_INTENT_INVALID");
@@ -138,7 +138,7 @@ function resolveRequest(request: GatewayDatabaseOpenRequest): {
     return {
       publicIntent: request.intent,
       effectiveIntent: request.simulate,
-      migrationLimit: request.migrationLimit ?? 15
+      migrationLimit: request.migrationLimit ?? 23
     };
   }
   if (
@@ -148,7 +148,7 @@ function resolveRequest(request: GatewayDatabaseOpenRequest): {
     return {
       publicIntent: request.intent,
       effectiveIntent: request.simulate,
-      migrationLimit: 15
+      migrationLimit: 23
     };
   }
   return fail("GATEWAY_DATABASE_INTENT_INVALID");
@@ -489,6 +489,56 @@ const EXPECTED_V15_SCHEMA_SHAPES = new Set([
   "170:68e191f479a563398c5139347697940900d6b675cb0dcf26e6e66815ab5114ab"
 ]);
 
+const EXPECTED_V16_SCHEMA_SHAPES = new Set([
+  "151:305046a7e3850a0b843b3f3c1472913a9af3c4cf49119f2176f697405ece29f2",
+  "173:073123334639988d75f6a85ffe83fa93f630938831800fa74c35094e3cbfd254"
+]);
+
+const EXPECTED_V21_SCHEMA_SHAPES = new Set([
+  "196:f7ee579067a87bd8a40772743df09912a6dec1531e3c33558d66192fc624c091",
+  "177:1940f7d71c036aac5d5b1de81a4d6dcc2b858022f5dff5b9cb82973bbf7587c2",
+  "199:27a5386b5c2816529f805135dbc29234524476df18cfaf45d24b9e47c1b70053"
+]);
+
+function validV22Schema(objects: CanonicalSchemaObject[]): boolean {
+ const accountObjects=objects.filter(x=>["admin_password_accounts","admin_login_throttle"].includes(x.tableName));
+ const base=objects.filter(x=>!["admin_password_accounts","admin_login_throttle"].includes(x.tableName));
+ const hash=(value: CanonicalSchemaObject[])=>createHash("sha256").update(JSON.stringify(value),"utf8").digest("hex");
+ return accountObjects.length===4 && hash(accountObjects)==="f8efa44f437f35029eeda90f596e95f3be09f42365aa642c5c6a7a49b8130b9f" && EXPECTED_V21_SCHEMA_SHAPES.has(`${base.length}:${hash(base)}`);
+}
+// Exact V23 provider table plus the unchanged, independently pinned V22 remainder.
+// SQLite canonicalizes the renamed table with double quotes; no other SQL rewriting is accepted.
+const V22_PROVIDER_SQL = "CREATE TABLE provider_profiles ( provider_profile_ref TEXT PRIMARY KEY, provider_kind TEXT NOT NULL CHECK (provider_kind IN ('fake', 'hermes', 'codex')), display_name TEXT NOT NULL, created_at TEXT NOT NULL )";
+const V23_PROVIDER_SQL = "CREATE TABLE \"provider_profiles\" ( provider_profile_ref TEXT PRIMARY KEY, provider_kind TEXT NOT NULL CHECK (provider_kind IN ('fake', 'hermes', 'codex', 'dsh')), display_name TEXT NOT NULL, created_at TEXT NOT NULL )";
+function validV23Schema(objects: CanonicalSchemaObject[]): boolean {
+ const providers = objects.filter(x=>x.type === "table" && x.name === "provider_profiles");
+ if(providers.length !== 1 || providers[0]!.tableName !== "provider_profiles" || providers[0]!.sql !== V23_PROVIDER_SQL) return false;
+ return validV22Schema(objects.map(x=>x === providers[0] ? {...x,sql:V22_PROVIDER_SQL}:x));
+}
+
+const EXPECTED_V20_SCHEMA_SHAPES = new Set([
+  "175:50dacfbe623a7275b74ecce964682ea4cb2b0f3d1b7ee9860cee606c6b1d4f89",
+  "194:9b30bac793cefec4938c46415ab70c6d60d47f6d8c679904e7e46f193eb2af17",
+  "197:f5b1d4c99b86bedddf08677573d552930b8418e54bbb1736e0ba84bbf56c35a0"
+]);
+
+const EXPECTED_V19_SCHEMA_SHAPES = new Set([
+  "171:6e872d43877f9992623cfba3276e87a23522cca0b79b562b3a972f0886e0b5d5",
+  "190:215dc3fb6a9fc01e454771feb6a3339a2b83164608b7d74b335273d50297e1a8",
+  "193:256cb9d1e7ac7f25e0c9b5263f5e2b573c1a59f9959b005460a9c644948bb759"
+]);
+
+const EXPECTED_V18_SCHEMA_SHAPES = new Set([
+  "166:6a028476e9d139b66e01d3c9929c2b011f2ee75ab34885e6d73dfbd9c5f6cd76",
+  "185:afed0161ff06aa9065f033c7f70662731232d983b2cd8bdb97626c725661c22d",
+  "188:48be6bf42eedee620b3bf17c66b5339ce0274c7bd96c4948699be1ca2a23f33a"
+]);
+
+const EXPECTED_V17_SCHEMA_SHAPES = new Set([
+  "151:76c6016daf67759a69bb14f68063e032be225e300625264e3bf42e5529f029ad",
+  "173:b4bf67e39e077563e2daa8fdcb00854a9314adfdc69fddd6da1500a562aa7dc3"
+]);
+
 export function gatewaySchemaFingerprint(database: SchemaInspectionDatabase): string {
   return createHash("sha256")
     .update(JSON.stringify(canonicalGatewaySchema(database)), "utf8")
@@ -499,7 +549,8 @@ function inspectSchema(
   database: SchemaInspectionDatabase,
   publicIntent: SecureDatabaseFile["intent"],
   effectiveIntent: SecureDatabaseFile["effectiveIntent"],
-  migrationLimit: SecureDatabaseFile["migrationLimit"]
+  migrationLimit: SecureDatabaseFile["migrationLimit"],
+  requiredCurrentVersion: 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 = 23
 ): void {
   try {
     const quick = database.prepare("PRAGMA quick_check").all();
@@ -519,13 +570,21 @@ function inspectSchema(
       || latest! < 1
       || latest! > migrationLimit
       || !exactLedger
-      || (effectiveIntent !== "migrate-create-or-existing" && latest !== 15)
+      || (effectiveIntent !== "migrate-create-or-existing" && latest !== requiredCurrentVersion)
       || (
         publicIntent === "migrate-create-or-existing"
         && !(
           latest === 10
           || latest === 14
           || latest === 15
+          || latest === 16
+          || latest === 17
+          || latest === 18
+          || latest === 19
+          || latest === 20
+          || latest === 21
+          || latest === 22
+          || latest === 23
         )
       )
     ) {
@@ -537,18 +596,36 @@ function inspectSchema(
       const validLegacyV10 = latest === 10 && EXPECTED_V10_SCHEMA_SHAPES.has(`${objects.length}:${fingerprint}`);
       const expectedCount = latest === 14 ? EXPECTED_V14_SCHEMA_OBJECT_COUNT : EXPECTED_V15_SCHEMA_OBJECT_COUNT;
       const expectedHash = latest === 14 ? EXPECTED_V14_SCHEMA_SHA256 : EXPECTED_V15_SCHEMA_SHA256;
+      const validV23 = latest === 23 && validV23Schema(objects);
+      const validV22 = latest === 22 && validV22Schema(objects);
+      const validV21 = latest === 21 && EXPECTED_V21_SCHEMA_SHAPES.has(`${objects.length}:${fingerprint}`);
+      const validV20 = latest === 20 && EXPECTED_V20_SCHEMA_SHAPES.has(`${objects.length}:${fingerprint}`);
+      const validV19 = latest === 19 && EXPECTED_V19_SCHEMA_SHAPES.has(`${objects.length}:${fingerprint}`);
+      const validV18 = latest === 18 && EXPECTED_V18_SCHEMA_SHAPES.has(`${objects.length}:${fingerprint}`);
+      const validV17 = latest === 17 && EXPECTED_V17_SCHEMA_SHAPES.has(`${objects.length}:${fingerprint}`);
+      const validV16 = latest === 16 && EXPECTED_V16_SCHEMA_SHAPES.has(`${objects.length}:${fingerprint}`);
       const validV15 = latest === 15 && EXPECTED_V15_SCHEMA_SHAPES.has(`${objects.length}:${fingerprint}`);
       if (
-        (latest === 10 && !validLegacyV10)
+        (latest === 23 && !validV23)
+        || (latest === 22 && !validV22)
+        || (latest === 21 && !validV21)
+        || (latest === 10 && !validLegacyV10)
         || (latest === 15 && !validV15)
-        || (latest !== 10 && latest !== 15 && (objects.length !== expectedCount || fingerprint !== expectedHash))
+        || (latest === 16 && !validV16)
+        || (latest === 17 && !validV17)
+        || (latest === 18 && !validV18)
+        || (latest === 20 && !validV20)
+        || (latest === 19 && !validV19)
+        || (latest !== 10 && latest !== 15 && latest !== 16 && latest !== 17 && latest !== 18 && latest !== 19 && latest !== 20 && latest !== 21 && latest !== 22 && latest !== 23 && (objects.length !== expectedCount || fingerprint !== expectedHash))
       ) {
         fail("GATEWAY_DATABASE_SCHEMA_INVALID");
       }
     }
+    if (latest === 23 && !(publicIntent === "test-create-or-existing" && effectiveIntent === "migrate-create-or-existing") && !validV23Schema(canonicalGatewaySchema(database))) fail("GATEWAY_DATABASE_SCHEMA_INVALID");
     if (effectiveIntent === "provision-existing") {
       const objects = canonicalGatewaySchema(database);
-      if (!EXPECTED_V15_SCHEMA_SHAPES.has(`${objects.length}:${gatewaySchemaFingerprint(database)}`)) {
+      const requiredShapes = requiredCurrentVersion === 15 ? EXPECTED_V15_SCHEMA_SHAPES : requiredCurrentVersion === 16 ? EXPECTED_V16_SCHEMA_SHAPES : requiredCurrentVersion === 17 ? EXPECTED_V17_SCHEMA_SHAPES : requiredCurrentVersion === 18 ? EXPECTED_V18_SCHEMA_SHAPES : requiredCurrentVersion === 19 ? EXPECTED_V19_SCHEMA_SHAPES : requiredCurrentVersion === 20 ? EXPECTED_V20_SCHEMA_SHAPES : EXPECTED_V21_SCHEMA_SHAPES;
+      if (requiredCurrentVersion === 23 ? !validV23Schema(objects) : requiredCurrentVersion === 22 ? !validV22Schema(objects) : !requiredShapes.has(`${objects.length}:${gatewaySchemaFingerprint(database)}`)) {
         fail("GATEWAY_DATABASE_SCHEMA_INVALID");
       }
     }
@@ -721,7 +798,8 @@ function assertImmutableValidatorConnectionClosed(
 
 function validateImmutableGatewayV15DatabaseWithHooks(
   input: ImmutableGatewayV15ValidationInput,
-  hooks: ImmutableGatewayV15ValidatorTestHooks
+  hooks: ImmutableGatewayV15ValidatorTestHooks,
+  requiredCurrentVersion: 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 = 15
 ): void {
   if (
     !isAbsolute(input.databasePath)
@@ -753,7 +831,7 @@ function validateImmutableGatewayV15DatabaseWithHooks(
       connectionDescriptor = newImmutableValidatorConnectionDescriptor(before, protectedPath);
       assertImmutableValidatorConnectionBound(connectionDescriptor, protectedPath);
       hooks.connectionDescriptor?.(connectionDescriptor);
-      inspectSchema(inspection, "provision-existing", "provision-existing", 15);
+      inspectSchema(inspection, "provision-existing", "provision-existing", requiredCurrentVersion, requiredCurrentVersion);
       assertImmutableValidatorConnectionBound(connectionDescriptor, protectedPath);
       assertNoSidecars(input.databasePath);
     } finally {
@@ -773,6 +851,15 @@ export function validateImmutableGatewayV15Database(
   input: ImmutableGatewayV15ValidationInput
 ): void {
   validateImmutableGatewayV15DatabaseWithHooks(input, {});
+}
+
+export function validateImmutableGatewayV16Database(input: ImmutableGatewayV15ValidationInput): void {
+  validateImmutableGatewayV15DatabaseWithHooks(input, {}, 16);
+}
+
+export function validateImmutableGatewayV16DatabaseForTest(input: ImmutableGatewayV15ValidationInput, hooks: ImmutableGatewayV15ValidatorTestHooks): void {
+  if (process.env.NODE_ENV !== "test") fail("GATEWAY_DATABASE_SCHEMA_INVALID");
+  validateImmutableGatewayV15DatabaseWithHooks(input, hooks, 16);
 }
 
 export function validateImmutableGatewayV15DatabaseForTest(
@@ -884,5 +971,83 @@ export function openSecureDatabaseFile(
       }
     }
     throw error;
+  }
+}
+
+export function validateImmutableGatewayV17Database(input: ImmutableGatewayV15ValidationInput): void {
+  validateImmutableGatewayV15DatabaseWithHooks(input, {}, 17);
+}
+export function validateImmutableGatewayV17DatabaseForTest(input: ImmutableGatewayV15ValidationInput, hooks: ImmutableGatewayV15ValidatorTestHooks): void {
+  if (process.env.NODE_ENV !== "test") fail("GATEWAY_DATABASE_SCHEMA_INVALID");
+  validateImmutableGatewayV15DatabaseWithHooks(input, hooks, 17);
+}
+
+export function validateImmutableGatewayV18Database(input: ImmutableGatewayV15ValidationInput): void {
+  validateImmutableGatewayV15DatabaseWithHooks(input, {}, 18);
+}
+export function validateImmutableGatewayV18DatabaseForTest(input: ImmutableGatewayV15ValidationInput, hooks: ImmutableGatewayV15ValidatorTestHooks): void {
+  if (process.env.NODE_ENV !== "test") fail("GATEWAY_DATABASE_SCHEMA_INVALID");
+  validateImmutableGatewayV15DatabaseWithHooks(input, hooks, 18);
+}
+
+export function validateImmutableGatewayV19Database(input: ImmutableGatewayV15ValidationInput): void {
+  validateImmutableGatewayV15DatabaseWithHooks(input, {}, 19);
+}
+export function validateImmutableGatewayV19DatabaseForTest(input: ImmutableGatewayV15ValidationInput, hooks: ImmutableGatewayV15ValidatorTestHooks): void {
+  if (process.env.NODE_ENV !== "test") fail("GATEWAY_DATABASE_SCHEMA_INVALID");
+  validateImmutableGatewayV15DatabaseWithHooks(input, hooks, 19);
+}
+
+export function validateImmutableGatewayV20Database(input: ImmutableGatewayV15ValidationInput): void {
+  validateImmutableGatewayV15DatabaseWithHooks(input, {}, 20);
+}
+export function validateImmutableGatewayV20DatabaseForTest(input: ImmutableGatewayV15ValidationInput, hooks: ImmutableGatewayV15ValidatorTestHooks): void {
+  if (process.env.NODE_ENV !== "test") fail("GATEWAY_DATABASE_SCHEMA_INVALID");
+  validateImmutableGatewayV15DatabaseWithHooks(input, hooks, 20);
+}
+
+export function validateImmutableGatewayV21Database(input: ImmutableGatewayV15ValidationInput): void {
+  validateImmutableGatewayV15DatabaseWithHooks(input, {}, 21);
+}
+
+export function validateImmutableGatewayV21DatabaseForTest(input: ImmutableGatewayV15ValidationInput, hooks: ImmutableGatewayV15ValidatorTestHooks): void {
+  if (process.env.NODE_ENV !== "test") fail("GATEWAY_DATABASE_SCHEMA_INVALID");
+  validateImmutableGatewayV15DatabaseWithHooks(input, hooks, 21);
+}
+
+export function validateImmutableGatewayV22Database(input: ImmutableGatewayV15ValidationInput): void {
+  validateImmutableGatewayV15DatabaseWithHooks(input, {}, 22);
+}
+export function validateImmutableGatewayRecoveryDatabase(input: ImmutableGatewayV15ValidationInput): void {
+  try { validateImmutableGatewayV21Database(input); }
+  catch(error) {
+    if (!(error instanceof Error) || error.message !== "GATEWAY_DATABASE_SCHEMA_INVALID") throw error;
+    try { validateImmutableGatewayV22Database(input); }
+    catch(error) {
+      if (!(error instanceof Error) || error.message !== "GATEWAY_DATABASE_SCHEMA_INVALID") throw error;
+      validateImmutableGatewayV23Database(input);
+    }
+  }
+}
+
+export function validateImmutableGatewayV22DatabaseForTest(input: ImmutableGatewayV15ValidationInput, hooks: ImmutableGatewayV15ValidatorTestHooks): void {
+ if(process.env.NODE_ENV!=="test") fail("GATEWAY_DATABASE_SCHEMA_INVALID");
+ validateImmutableGatewayV15DatabaseWithHooks(input,hooks,22);
+}
+
+export function validateImmutableGatewayV23Database(input: ImmutableGatewayV15ValidationInput): void {
+  validateImmutableGatewayV15DatabaseWithHooks(input, {}, 23);
+}
+export function validateImmutableGatewayV23DatabaseForTest(input: ImmutableGatewayV15ValidationInput, hooks: ImmutableGatewayV15ValidatorTestHooks): void {
+  if(process.env.NODE_ENV!=="test") fail("GATEWAY_DATABASE_SCHEMA_INVALID");
+  validateImmutableGatewayV15DatabaseWithHooks(input,hooks,23);
+}
+
+/** Read-only precondition, NOT a downgrade or backup-restore operation.
+ * A rollback must retain post-upgrade writes and pass the historical validator. */
+export function assertV23ProviderDowngradeSafe(database: SchemaInspectionDatabase): void {
+  inspectSchema(database, "provision-existing", "provision-existing", 23, 23);
+  if (database.prepare("SELECT 1 FROM provider_profiles WHERE provider_kind='dsh' LIMIT 1").all().length) {
+    fail("GATEWAY_DOWNGRADE_DSH_DATA_PRESENT");
   }
 }

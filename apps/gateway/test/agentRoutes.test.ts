@@ -25,7 +25,7 @@ const configuredAgentRuntimes = [
   },
   {
     agentRef: "agent:hermes-zzh",
-    displayName: "于途",
+    displayName: "助理甲",
     providerProfileRef: "provider-profile:hermes-zzh",
     providerKind: "hermes" as const
   }
@@ -155,7 +155,8 @@ describe("Admin Agent routes", () => {
         status: "problem",
         statusLabel: "有问题",
         activeTurnCount: 0,
-        publicProblem: "Agent 当前无法连接。"
+        publicProblem: "Agent 状态尚未初始化。",
+        healthStatus: "unknown"
       })])
     );
     const denied = await app.inject({

@@ -109,6 +109,7 @@ export const KNOWN_SYNC_EVENT_TYPES = [
   "work.created",
   "thread.message.created",
   "chat.work.created",
+  "chat.personal.work.created",
   "work.progress.updated",
   "thread.provider_turn.failed",
   "thread.provider_turn.succeeded"
@@ -200,6 +201,12 @@ const chatWorkCreatedEventShape = syncEventEnvelopeSchema
   })
   .strict();
 
+const personalChatWorkCreatedEventShape = syncEventEnvelopeSchema.extend({
+  eventType:z.literal("chat.personal.work.created"),aggregateType:z.literal("chat_work_conversion"),
+  aggregateRef:syncChatWorkConversionRefSchema,threadRef:syncThreadRefSchema,
+  payload:z.object({conversionRef:syncChatWorkConversionRefSchema,chatRef:z.string().regex(/^chat:[a-z0-9][a-z0-9._:-]{1,126}$/),workConversationRef:syncWorkConversationRefSchema,sourceMessageRefs:z.array(syncMessageRefSchema).min(1).max(100)}).strict()
+}).strict();
+
 const workProgressUpdatedEventShape = syncEventEnvelopeSchema
   .extend({
     eventType: z.literal("work.progress.updated"),
@@ -263,6 +270,7 @@ const knownSyncEventShapeSchema = z.discriminatedUnion("eventType", [
   workCreatedEventShape,
   threadMessageCreatedEventShape,
   chatWorkCreatedEventShape,
+  personalChatWorkCreatedEventShape,
   workProgressUpdatedEventShape,
   providerTurnFailedEventShape,
   providerTurnSucceededEventShape
@@ -318,6 +326,7 @@ export const knownSyncEventSchema = knownSyncEventShapeSchema.superRefine((event
         });
       }
       break;
+    case "chat.personal.work.created":
     case "chat.work.created":
       if (event.aggregateRef !== event.payload.conversionRef) {
         context.addIssue({

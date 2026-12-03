@@ -37,7 +37,12 @@ const migrationVersions = [
   { version: 12 },
   { version: 13 },
   { version: 14 },
-  { version: 15 }
+  { version: 15 },
+  { version: 16 },
+  { version: 17 },
+  { version: 18 },
+  { version: 19 },
+  { version: 20 }, { version: 21 }, {version:22}, {version:23}
 ];
 
 const openAtVersion = (
@@ -323,7 +328,7 @@ describe("gateway database", () => {
         applied_at TEXT NOT NULL
       );
       INSERT INTO schema_migrations(version, applied_at)
-      VALUES(16, '2026-07-25T00:00:00.000Z');
+      VALUES(18, '2026-07-25T00:00:00.000Z');
     `);
     legacy.close();
     chmodSync(databasePath, 0o600);
@@ -573,7 +578,7 @@ describe("gateway database", () => {
 
     db = openGatewayDatabase(databasePath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing" });
     expect(db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get())
-      .toEqual({ version: 15 });
+      .toEqual({ version: 23 });
     expect(db.prepare(
       `SELECT request_sha256, service_ref, family_ref, actor_context_ref,
               requested_external_session_ref, timeout_ms
@@ -638,7 +643,7 @@ describe("gateway database", () => {
 
     db = openGatewayDatabase(databasePath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing" });
     expect(db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get())
-      .toEqual({ version: 15 });
+      .toEqual({ version: 23 });
     expect(db.prepare("PRAGMA table_info(federation_actor_contexts)").all().map(
       (column) => String((column as { name: unknown }).name)
     )).toEqual([

@@ -1,3 +1,4 @@
+import { statusDot, bindCardDisclosure } from "./admin-agents.js";
 const BOARDS = { "diy-n16r8": "DIY N16R8", "esp32-s3-box3": "ESP32-S3 BOX-3", "waveshare-audio": "微雪音频板" };
 const PHASES = { waiting_for_wake: "等待唤醒", listening: "正在聆听", processing: "正在处理", speaking: "正在播放", muted: "已静音", starting: "正在启动", reconnecting: "正在重连", stopped: "已停止", not_configured: "尚未配置", unknown: "状态未知" };
 const SERVICES = { running: "运行中", stopped: "已停止", not_configured: "尚未配置", unknown: "状态未知" };
@@ -45,6 +46,7 @@ export function createSpeakerMonitor({
   let destroyed = false;
   let pending = false;
   let snapshot = null;
+  const expanded = new Set();
   const abort = new AbortController();
   let timer = null;
   function node(tag, text, className) {
@@ -54,6 +56,8 @@ export function createSpeakerMonitor({
     return result;
   }
   function render(message) {
+    const focused = documentRef.activeElement?.getAttribute?.("data-speaker-toggle");
+    const focusedCard = documentRef.activeElement?.getAttribute?.("data-speaker-card");
     const current = now().getTime();
     const source = snapshot && snapshot.sampledAt !== null && current - Date.parse(snapshot.sampledAt) > 30_000
       ? "stale" : snapshot?.sourceState;
@@ -70,9 +74,26 @@ export function createSpeakerMonitor({
       const link = unknown ? "unknown" : s.linkState;
       const transport = { wifi: "Wi-Fi", usb: "USB", unknown: "连接" }[s.transport];
       const card = node("article", undefined, "speaker-card");
-      card.append(node("h3", s.displayName), node("p", `${BOARDS[s.board]} · ${s.room ?? "未设置房间"}`, "speaker-meta"));
+      const toggle = node("button", undefined, "speaker-toggle");
+      toggle.setAttribute("type", "button");
+      toggle.setAttribute("data-speaker-toggle", s.speakerId);
+      toggle.setAttribute("aria-controls", `speaker-details-${s.speakerId}`);
+      toggle.setAttribute("aria-expanded", String(expanded.has(s.speakerId)));
+      const problemState = !unknown && ["identity_mismatch", "upstream_unavailable"].includes(s.problemCode);
+      const inactive = ["disconnected", "service_stopped", "telemetry_stale", "telemetry_unavailable"].includes(s.problemCode);
+      const working = !unknown && link === "connected" && ["listening", "processing", "speaking"].includes(s.phase);
+      const dotState = problemState ? "error" : inactive || link === "unknown" || link === "disconnected" ? "offline" : working ? "working" : "idle";
+      const dotLabel = problemState ? PROBLEMS[s.problemCode] : inactive ? PROBLEMS[s.problemCode] : link === "unknown" ? "状态未知" : link === "disconnected" ? "离线" : working ? "正在工作中" : "在线空闲";
+      toggle.append(statusDot(documentRef, dotState, dotLabel), node("span", s.displayName, "speaker-name"));
+      const panel = node("div", undefined, "speaker-detail-panel");
+      panel.setAttribute("id", `speaker-details-${s.speakerId}`);
+      panel.setAttribute("data-speaker-details", s.speakerId);
+      panel.hidden = !expanded.has(s.speakerId);
+      bindCardDisclosure({ card, panel, id: `speaker-details-${s.speakerId}`, label: s.displayName, toggle, expanded: expanded.has(s.speakerId), onChange: open => { if (open) expanded.add(s.speakerId); else expanded.delete(s.speakerId); } });
+      card.setAttribute("data-speaker-card", s.speakerId);
+      panel.append(node("p", `${BOARDS[s.board]} · ${s.room ?? "未设置房间"}`, "speaker-meta"));
       const connection = node("p", `${transport} ${{ connected: "已连接", disconnected: "已断开", unknown: "状态未知" }[link]}`, `speaker-link speaker-link-${link}`);
-      card.append(connection, node("p", stale ? "USB 插入状态未知" : (s.usbConnected ? "USB 已插入" : "USB 未插入")));
+      panel.append(connection, node("p", stale ? "USB 插入状态未知" : (s.usbConnected ? "USB 已插入" : "USB 未插入")));
       const details = node("dl", undefined, "speaker-details");
       const rows = [
         ["语音服务", SERVICES[unknown ? "unknown" : s.serviceState]],
@@ -80,15 +101,19 @@ export function createSpeakerMonitor({
         ["固件", s.firmware ?? "未知"],
         ["音量", s.volumePercent === null ? "未知" : `${s.volumePercent}%`],
         ["能力", `${s.capabilities.wifi ? "支持 Wi-Fi" : "无 Wi-Fi"} · ${s.capabilities.aec ? "支持 AEC" : "无 AEC"} · ${s.capabilities.duplex ? "全双工" : "半双工"}`],
-        ["运行更新", s.runtimeUpdatedAt ?? "暂无数据"]
+        ["运行更新", s.runtimeUpdatedAt ?? "暂无数据"],
+        ["采样时间", snapshot.sampledAt ?? "暂无数据"]
       ];
       for (const [label, value] of rows) details.append(node("dt", label), node("dd", value));
-      card.append(details);
+      panel.append(details);
       const problem = unknown ? (stale || s.runtimeUpdatedAt !== null ? "telemetry_stale" : "telemetry_unavailable") : s.problemCode;
-      if (problem) card.append(node("p", PROBLEMS[problem], "speaker-problem"));
+      if (problem) panel.append(node("p", PROBLEMS[problem], "speaker-problem"));
+      card.append(toggle, panel);
       cards.append(card);
     }
-    root.replaceChildren(heading, status, node("p", `采样时间：${snapshot?.sampledAt ?? "暂无数据"}`, "speaker-meta"), cards);
+    root.replaceChildren(heading, ...(source === "ready" && !message ? [] : [status]), cards);
+    if (focusedCard) root.querySelector?.(`[data-speaker-card="${focusedCard}"]`)?.focus();
+    if (focused && /^[a-f0-9]{12}$/.test(focused)) root.querySelector?.(`[data-speaker-toggle="${focused}"]`)?.focus();
     if (source === "ready" && snapshot.speakers.length === 0) root.append(node("p", "暂无已登记音箱。"));
   }
   function stop() {
@@ -105,6 +130,7 @@ export function createSpeakerMonitor({
       const value = await api.speakers({ signal: abort.signal });
       if (destroyed) return;
       snapshot = normalizeSpeakerResponse(value);
+      for (const id of expanded) if (!snapshot.speakers.some(s => s.speakerId === id)) expanded.delete(id);
       render();
     } catch (error) {
       if (destroyed) return;
@@ -125,6 +151,7 @@ export function createSpeakerMonitor({
       destroyed = true;
       stop();
       snapshot = null;
+      expanded.clear();
       root.replaceChildren();
     }
   };

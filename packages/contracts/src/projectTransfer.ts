@@ -1,0 +1,22 @@
+import {z} from "zod";
+import {attachmentPublicMetadataSchema,attachmentRefSchema,threadMessageSchema} from "./chatWork.js";
+const messageRefSchema=threadMessageSchema.shape.messageRef;
+const version=z.literal("project-transfer/1.0");
+export const projectTransferRefSchema=z.string().regex(/^project-transfer:[a-z0-9][a-z0-9._:-]{1,126}$/);
+const target={schemaVersion:version,workflowId:z.uuid()};
+export const projectTransferPrepareRequestSchema=z.object({...target,commandKey:z.uuid(),agentRef:z.string().regex(/^agent:[a-z0-9][a-z0-9._:-]{1,126}$/),chatRef:z.string().regex(/^chat:[a-z0-9][a-z0-9._:-]{1,126}$/).optional(),messageRefs:z.array(messageRefSchema).min(1).max(100).refine(v=>new Set(v).size===v.length)}).strict();
+export const projectTransferFinalizeRequestSchema=z.object({...target,transferRef:projectTransferRefSchema,commandKey:z.uuid()}).strict();
+export const projectTransferReadRequestSchema=z.object({...target,transferRef:projectTransferRefSchema}).strict();
+export const projectTransferAssetSchema=attachmentPublicMetadataSchema.omit({downloadUrl:true});
+export const projectTransferMessageSchema=z.object({messageRef:messageRefSchema,role:z.enum(["user","assistant"]),text:z.string().max(12000),attachmentRefs:z.array(attachmentRefSchema).max(10).refine(v=>new Set(v).size===v.length)}).strict();
+export const projectTransferSnapshotSchema=z.object({...target,transferRef:projectTransferRefSchema,state:z.enum(["prepared","ready"]),snapshotHash:z.string().regex(/^sha256:[a-f0-9]{64}$/),messages:z.array(projectTransferMessageSchema).min(1).max(100),assets:z.array(projectTransferAssetSchema).max(1000)}).strict().superRefine((value,ctx)=>{
+ const refs=value.messages.flatMap(m=>m.attachmentRefs),assets=value.assets.map(a=>a.attachmentRef);
+ if(new Set(value.messages.map(m=>m.messageRef)).size!==value.messages.length||new Set(assets).size!==assets.length||refs.some(ref=>!assets.includes(ref))||assets.some(ref=>!refs.includes(ref)))ctx.addIssue({code:"custom",message:"Every asset must belong exactly to the selected messages"});
+ if(value.messages.some(m=>!m.text.trim()&&!m.attachmentRefs.length))ctx.addIssue({code:"custom",message:"Selected message requires text or an attachment"});
+ if(new TextEncoder().encode(JSON.stringify(value)).byteLength>262144)ctx.addIssue({code:"custom",message:"Selected transfer exceeds the bounded snapshot size"});
+});
+export const projectTransferMemberDirectorySchema=z.object({schemaVersion:version,people:z.array(z.object({personRef:z.string().regex(/^person:[a-z0-9][a-z0-9._:-]{1,126}$/),displayName:z.string().min(1).max(80)}).strict()).max(1000)}).strict();
+export type ProjectTransferPrepareRequest=z.infer<typeof projectTransferPrepareRequestSchema>;
+export type ProjectTransferFinalizeRequest=z.infer<typeof projectTransferFinalizeRequestSchema>;
+export type ProjectTransferReadRequest=z.infer<typeof projectTransferReadRequestSchema>;
+export type ProjectTransferSnapshot=z.infer<typeof projectTransferSnapshotSchema>;

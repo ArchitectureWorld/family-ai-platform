@@ -111,7 +111,7 @@ async function atomicWrite(path, content) {
   }
 }
 
-function validateCurrentEntry(databasePath, entry, checkedAt) {
+function validateCurrentEntry(databasePath, entry, checkedAt, requireUnconfigured = false, requireConfigured = false) {
   exactPath(databasePath);
   let database;
   try {
@@ -120,10 +120,10 @@ function validateCurrentEntry(databasePath, entry, checkedAt) {
     const schema = database.prepare(
       "SELECT MAX(version) AS version FROM schema_migrations"
     ).get();
-    if (schema?.version !== 15) fail("PROTECTED_ADMIN_ENTRY_INVALID");
+    if (schema?.version !== 17 && schema?.version !== 18 && schema?.version !== 19 && schema?.version !== 20 && schema?.version !== 21 && schema?.version !== 22 && schema?.version !== 23) fail("PROTECTED_ADMIN_ENTRY_INVALID");
     const row = database.prepare([
       "SELECT es.token_hash, es.status, es.expires_at,",
-      "eb.entry_binding_ref, eb.family_ref, eb.person_ref, eb.device_ref",
+      "eb.entry_binding_ref, eb.family_ref, eb.person_ref, eb.device_ref, fm.family_role",
       "FROM entry_sessions es",
       "JOIN entry_bindings eb ON eb.entry_binding_ref = es.entry_binding_ref",
       "AND eb.status = 'active' AND eb.audience = 'family_admin'",
@@ -149,6 +149,14 @@ function validateCurrentEntry(databasePath, entry, checkedAt) {
       stored.length !== 32 ||
       !timingSafeEqual(expected, stored)
     ) fail("PROTECTED_ADMIN_ENTRY_INVALID");
+    if (requireUnconfigured && ((schema.version !== 22 && schema.version !== 23) || database.prepare("SELECT 1 FROM admin_password_accounts WHERE person_ref = ?").get(entry.personRef))) fail("ADMIN_ACCOUNT_EXISTS");
+    if (requireConfigured) {
+      if ((schema.version !== 22 && schema.version !== 23) || row.family_role !== "owner") fail("ADMIN_RESET_ACCOUNT_REQUIRED");
+      const account=database.prepare("SELECT password_hash FROM admin_password_accounts WHERE person_ref = ?").get(entry.personRef);
+      if(typeof account?.password_hash!=="string"||!account.password_hash)fail("ADMIN_RESET_ACCOUNT_REQUIRED");
+      return createHash("sha256").update(account.password_hash,"utf8").digest("hex");
+    }
+
   } catch {
     fail("PROTECTED_ADMIN_ENTRY_INVALID");
   } finally {
@@ -173,8 +181,10 @@ export async function createProductionAdminActivation({
   activationPath,
   databasePath,
   now = () => new Date(),
-  randomBytesImpl = randomBytes
+  randomBytesImpl = randomBytes,
+  ttlSeconds
 } = {}) {
+  if (ttlSeconds !== undefined && (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 300)) fail("ADMIN_PRODUCTION_ACTIVATION_ARGUMENTS_INVALID");
   const entry = validateEntry(await readProtectedJson(adminEntryPath));
   const createdAt = now();
   validateCurrentEntry(databasePath, entry, createdAt);
@@ -187,11 +197,11 @@ export async function createProductionAdminActivation({
     await atomicWrite(
       activationPath,
       `${JSON.stringify({
-        version: 2,
+        version: ttlSeconds === undefined ? 2 : 1,
         createdAt: createdAt.toISOString(),
         salt: salt.toString("base64url"),
         codeHash: hash(salt, activationCode),
-        failedAttempts: 0
+        ...(ttlSeconds === undefined ? { failedAttempts: 0 } : { expiresAt: new Date(createdAt.getTime() + ttlSeconds * 1000).toISOString() })
       })}\n`
     );
     written = true;
@@ -203,14 +213,15 @@ export async function createProductionAdminActivation({
 
 function parseArgs(argv) {
   if (
-    argv.length !== 6 ||
+    (argv.length !== 6 && argv.length !== 8) ||
+    (argv.length === 8 && argv[6] !== "--ttl-seconds") ||
     argv[0] !== "--database" ||
     argv[2] !== "--entry" ||
     argv[4] !== "--output"
   ) {
     fail("ADMIN_PRODUCTION_ACTIVATION_ARGUMENTS_INVALID");
   }
-  return { databasePath: argv[1], adminEntryPath: argv[3], activationPath: argv[5] };
+  return { databasePath: argv[1], adminEntryPath: argv[3], activationPath: argv[5], ...(argv.length === 8 ? { ttlSeconds: Number(argv[7]) } : {}) };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -229,3 +240,25 @@ export const productionActivationInternals = Object.freeze({
   validateEntry,
   hash
 });
+
+// Operator-only: consumes protected root internally; returns only public binding references.
+export async function verifiedRecoveryOwner({databasePath,adminEntryPath,verifiedPersonRef,selectedOrigin,additionalOrigin,now=()=>new Date()}) {
+ const entry=validateEntry(await readProtectedJson(adminEntryPath));
+ if(entry.personRef!==verifiedPersonRef) fail("ADMIN_RECOVERY_OWNER_MISMATCH");
+ validateCurrentEntry(databasePath,entry,now(),true);
+ const origin=selectedOrigin??entry.origin;
+ const exactOrigin=v=>typeof v==='string'&&v.startsWith('https:')&&new URL(v).origin===v;
+ if(!exactOrigin(origin)||(additionalOrigin!==undefined&&!exactOrigin(additionalOrigin))||(origin!==entry.origin&&origin!==additionalOrigin))fail('ADMIN_RECOVERY_ORIGIN_INVALID');
+ const {familyRef,personRef,deviceRef,entryBindingRef,entrySessionRef}=entry;
+ return {origin,familyRef,personRef,deviceRef,entryBindingRef,entrySessionRef};
+}
+
+// Distinct, operator-only reset preflight: no alternate origin and no password hash leaves the read-only DB boundary.
+export async function verifiedPasswordResetOwner({databasePath,adminEntryPath,verifiedPersonRef,selectedOrigin,isPrivateAdminOrigin,now=()=>new Date()}) {
+ const entry=validateEntry(await readProtectedJson(adminEntryPath));
+ if(entry.personRef!==verifiedPersonRef)fail("ADMIN_RECOVERY_OWNER_MISMATCH");
+ if((selectedOrigin!==undefined&&selectedOrigin!==entry.origin)||!isPrivateAdminOrigin(entry.origin))fail("ADMIN_RECOVERY_ORIGIN_INVALID");
+ const credentialFingerprint=validateCurrentEntry(databasePath,entry,now(),false,true);
+ const {origin,familyRef,personRef,deviceRef,entryBindingRef,entrySessionRef}=entry;
+ return {owner:{origin,familyRef,personRef,deviceRef,entryBindingRef,entrySessionRef},credentialFingerprint};
+}

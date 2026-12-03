@@ -7,7 +7,7 @@ export interface AgentDescriptorV1 {
   agentRef: string;
   displayName: string;
   kind: "agent";
-  runtime: "hermes-local";
+  runtime: "hermes-local" | "dsh-local";
   status: "available" | "unavailable" | "disabled";
   capabilities: readonly string[];
   system: boolean;
@@ -48,6 +48,7 @@ export interface AgentInvocationRequestV1 {
   externalSessionRef?: string;
   prompt: string;
   timeoutMs: number;
+  resultPersistence?: "durable-v1";
 }
 
 export interface AgentInvocationResultV1 {
@@ -108,7 +109,7 @@ export const agentDescriptorV1Schema = z
     agentRef: agentRefSchema,
     displayName: z.string().trim().min(1).max(80),
     kind: z.literal("agent"),
-    runtime: z.literal("hermes-local"),
+    runtime: z.enum(["hermes-local", "dsh-local"]),
     status: z.enum(["available", "unavailable", "disabled"]),
     capabilities: z.array(capabilitySchema).min(1).max(100),
     system: z.boolean(),
@@ -154,6 +155,7 @@ export const agentInvocationRequestV1Schema = z
     localSessionRef: localSessionRefSchema,
     externalSessionRef: externalSessionRefSchema.optional(),
     prompt: invocationPromptSchema,
+    resultPersistence: z.literal("durable-v1").optional(),
     timeoutMs: z.number().int().min(1000).max(300000)
   })
   .strict();
@@ -230,7 +232,7 @@ const federationInvocationSucceededV1Schema = z.object({
   status: z.literal("succeeded"),
   externalSessionRef: externalSessionRefSchema,
   completedAt: timestampSchema,
-  outputAvailable: z.literal(false)
+  outputAvailable: z.boolean()
 }).strict();
 
 const federationInvocationFailedV1Schema = z.object({

@@ -7,6 +7,7 @@ import {
   ProviderAdapterRouter
 } from "@family-ai/provider-adapter-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChatWorkProviderRepository } from "../src/chatWorkProvider.js";
 import { openGatewayDatabase } from "../src/database.js";
 import {
   AgentStatusService,
@@ -59,20 +60,36 @@ describe("Agent status aggregation", () => {
     expect(result.publicProblem).toBe("Agent 任务执行超时。");
   });
 
-  it("reports only the fixed recent-invocation problem", () => {
+  it("keeps recovered service idle while retaining its last failed invocation", () => {
     const result = snapshot({
       latestSucceededAt: "2026-07-28T11:59:00.000Z",
       latestFailedAt: "2026-07-28T12:00:00.000Z"
     });
-    expect(result.status).toBe("problem");
-    expect(result.publicProblem).toBe("Agent 最近一次调用失败。");
+    expect(result.status).toBe("idle");
+    expect(result.publicProblem).toBeNull();
+    expect(result.recentInvocation).toMatchObject({ status: "failed", completedAt: checkedAt, source: "gateway_invocation_history" });
   });
+  it("does not require a successful model record to recognize an online idle service", () => {
+    expect(snapshot({latestFailedAt: checkedAt, latestSucceededAt: null})).toMatchObject({status: "idle", publicProblem: null, recentInvocation: {status: "failed"}});
+    expect(snapshot()).toMatchObject({status: "idle", recentInvocation: {status: "none", completedAt: null}});
+  });
+  it("keeps an active request orange after a historical failure", () => {
+    expect(snapshot({pending: 1, latestFailedAt: checkedAt})).toMatchObject({status: "working", publicProblem: null});
+  });
+  it.each(["offline", "degraded"] as const)("preserves a current %s health result independently of history", health => {
+    expect(snapshot({health, latestSucceededAt: checkedAt})).toMatchObject({status: "problem", healthStatus: health});
+  });
+  it("continues reporting current degraded health after repeated failed calls", () => {
+    expect(snapshot({health: "degraded", pending: 1, latestFailedAt: checkedAt})).toMatchObject({status: "problem", publicProblem: "Agent 当前无法连接。"});
+  });
+
 });
 
 describe("AgentStatusService", () => {
   const directories: string[] = [];
 
   afterEach(() => {
+    vi.restoreAllMocks();
     for (const directory of directories.splice(0)) {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -128,6 +145,38 @@ describe("AgentStatusService", () => {
     current = new Date(current.getTime() + 1);
     expect((await service.snapshot("agent:test")).status).toBe("idle");
     expect(health).toHaveBeenCalledTimes(2);
+    const requestedAt=current.getTime()-60000;
+    vi.spyOn(ChatWorkProviderRepository.prototype,'statusFacts').mockImplementation((_agent,cutoff)=>({pending:1,stalePending:requestedAt<Date.parse(cutoff)?1:0,latestFailedAt:null,latestSucceededAt:null}));
+    expect((await service.snapshot('agent:test')).status).toBe('working');
+    current=new Date(requestedAt+120000);
+    expect((await service.snapshot('agent:test')).status).toBe('working');
+    current=new Date(requestedAt+125001);
+    expect((await service.snapshot('agent:test')).publicProblem).toBe('Agent 任务执行超时。');
+    db.close();
+  });
+
+  it("preserves probe time through the cache, treats unreachable health as unknown, and observes recovery", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agent-health-observation-")); directories.push(directory);
+    const db = openGatewayDatabase(join(directory, "gateway.sqlite"), {intent: "test-create-or-existing", simulate: "migrate-create-or-existing"});
+    db.prepare("INSERT INTO provider_profiles(provider_profile_ref,provider_kind,display_name,created_at) VALUES('provider-profile:probe','fake','Probe',?)").run(checkedAt);
+    db.prepare("INSERT INTO agents(agent_ref,display_name,created_at) VALUES('agent:probe','Probe',?)").run(checkedAt);
+    db.prepare("INSERT INTO agent_runtime_bindings(agent_ref,provider_profile_ref,status,created_at,updated_at) VALUES('agent:probe','provider-profile:probe','active',?,?)").run(checkedAt,checkedAt);
+    let now = new Date(checkedAt); let mode: "online" | "degraded" | "offline" | "throw" = "online";
+    const health = vi.fn(async () => { if (mode === "throw") throw Error("SENTINEL_PRIVATE_TOKEN"); return {protocolVersion: 1 as const,adapterRef:"adapter:probe",providerProfiles:["provider-profile:probe"],status:mode,checkedAt:now.toISOString()}; });
+    const service = new AgentStatusService(db,ProviderAdapterRouter.single("provider-profile:probe",{health,invoke:async()=>{throw Error("no model calls");}}),{now:()=>now});
+    expect(await service.snapshot("agent:probe")).toMatchObject({status:"idle",healthStatus:"online",healthCheckedAt:checkedAt});
+    now = new Date(now.getTime()+4999); mode = "throw";
+    expect((await service.snapshot("agent:probe")).healthCheckedAt).toBe(checkedAt); expect(health).toHaveBeenCalledTimes(1);
+    now = new Date(now.getTime()+1);
+    expect(await service.snapshot("agent:probe")).toMatchObject({status:"problem",healthStatus:"unknown",publicProblem:"Agent 状态尚未初始化。"});
+    now = new Date(now.getTime()+5000); mode = "degraded";
+    expect((await service.snapshot("agent:probe")).healthStatus).toBe("degraded");
+    now = new Date(now.getTime()+5000);
+    expect((await service.snapshot("agent:probe")).status).toBe("problem");
+    now = new Date(now.getTime()+5000); mode = "offline";
+    expect((await service.snapshot("agent:probe")).healthStatus).toBe("offline");
+    now = new Date(now.getTime()+5000); mode = "online";
+    expect((await service.snapshot("agent:probe")).status).toBe("idle");
     db.close();
   });
 
@@ -167,4 +216,8 @@ describe("AgentStatusService", () => {
     });
     db.close();
   });
+});
+
+it("retains the last failure detail even after a later successful call", () => {
+  expect(snapshot({latestFailedAt:"2026-07-28T11:58:00.000Z",latestSucceededAt:checkedAt,latestFailureCode:"PROVIDER_TIMEOUT"})).toMatchObject({status:"idle",recentInvocation:{status:"succeeded"},lastFailure:{completedAt:"2026-07-28T11:58:00.000Z",errorCode:"PROVIDER_TIMEOUT",publicError:"调用超时。",source:"gateway_invocation_history"}});
 });

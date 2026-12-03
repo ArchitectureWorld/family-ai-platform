@@ -33,31 +33,25 @@
 
       <section class="state-card" data-state="management" hidden>
         <nav class="admin-page-navigation" aria-label="管理员页面">
-          <button
-            class="admin-page-button is-selected"
-            data-admin-page="members"
-            type="button"
-            aria-selected="true"
-          >
-            成员与 Agent 配置
-          </button>
-          <button
-            class="admin-page-button"
-            data-admin-page="workspace"
-            type="button"
-            aria-selected="false"
-          >
-            系统工作台
-          </button>
-          <button class="admin-page-button" data-admin-page="devices" type="button" aria-selected="false">设备管理</button>
+          <button class="admin-page-button is-selected" data-admin-page="members" type="button" aria-selected="true">管理总览</button>
+          <button class="admin-page-button" data-admin-page="workspace" type="button" aria-selected="false">系统工作台</button>
+          <button class="admin-page-button" data-admin-page="provider-costs" type="button" aria-selected="false">模型账户与额度</button>
+          <button class="admin-page-button" data-admin-page="dsh-models" type="button" aria-selected="false">DSH 模型配置</button>
         </nav>
-        <div id="admin-members-page">
-          <p class="eyebrow">家庭控制台</p>
-          <h2>成员与 Agent 配置</h2>
+        <div id="admin-overview-page">
           <div id="family-summary"></div>
-          <div id="member-management-root"></div>
+          <div class="admin-overview-grid">
+            <section id="admin-members-page" aria-label="成员管理">
+              <div id="member-management-root"></div>
+            </section>
+            <aside class="admin-overview-side" aria-label="平台与设备">
+              <section id="admin-agents-page" aria-label="平台Agent管理"></section>
+              <section id="admin-devices-page" aria-label="家庭音箱状态"></section>
+            </aside>
+          </div>
         </div>
-        <section id="admin-devices-page" aria-label="家庭音箱状态" hidden></section>
+        <section id="admin-provider-costs-page" aria-label="模型账户与额度" hidden></section>
+        <section id="admin-dsh-models-page" aria-label="DSH 模型配置" hidden></section>
         <div id="admin-workspace-page" hidden>
           <section
             class="agent-monitor compact"
@@ -69,31 +63,16 @@
             class="admin-agent-workspace"
             id="admin-agent-workspace"
             data-agent-workspace
-            aria-label="朱宁与 Codex 系统工作台"
+            aria-label="家庭管家与 Codex 系统工作台"
           ></section>
         </div>
       </section>
 
       <section class="state-card recovery" data-state="recovery-required" hidden>
         <p class="eyebrow">需要管理员入口</p>
-        <h2>管理员入口暂时不可用</h2>
-        <p>请输入本机 operator 刚生成的一次性激活码。激活码没有时间限制，但只能使用一次。</p>
-        <form id="admin-activation-form" class="activation-form" hidden>
-          <label class="field">
-            <span>一次性激活码</span>
-            <input
-              id="admin-activation-code"
-              name="code"
-              autocomplete="one-time-code"
-              inputmode="text"
-              maxlength="11"
-              pattern="[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}"
-              required
-            >
-          </label>
-          <button class="primary-button" type="submit">激活管理员设备</button>
-          <p class="form-message" id="admin-activation-feedback" role="status" aria-live="polite"></p>
-        </form>
+        <h2>管理员登录</h2>
+        <p>使用管理员账号和密码登录。</p>
+
       </section>
     </main>
     <script type="module" src="/admin/assets/admin.js"></script>

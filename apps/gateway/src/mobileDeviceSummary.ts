@@ -20,7 +20,7 @@ export class MobileDeviceSummaryRepository {
         AND eb.audience = 'personal'
         AND eb.status = 'active'
        WHERE d.status = 'active'
-         AND d.terminal_type = 'mobile'`
+         AND d.terminal_type IN ('mobile', 'web')`
     ).get(familyRef, personRef) as { count: number };
     return Number(row.count);
   }

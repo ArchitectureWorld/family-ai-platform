@@ -191,4 +191,15 @@ describe("attachment metadata repository", () => {
     }]);
     expect(repository.familyReservedBytes(familyRef)).toBe(0);
   });
+  it("preserves owner upload command identity after reopen and rejects changed payload before quota", () => {
+    const input={familyRef,personRef,fileName:'synthetic.txt',declaredMediaType:'text/plain',sizeBytes:8,commandKey:'11111111-1111-4111-8111-111111111111',expectedSha256:'a'.repeat(64)};
+    const first=repository.reserveUpload(input);
+    expect(repository.reserveUpload(input)).toEqual(first);
+    expect(new AttachmentRepository(db,{quotaBytes:12,now:()=>now}).reserveUpload(input)).toEqual(first);
+    expect(()=>repository.reserveUpload({...input,expectedSha256:'b'.repeat(64)})).toThrowError(expect.objectContaining({code:'ATTACHMENT_COMMAND_CONFLICT'}));
+    expect(repository.familyReservedBytes(familyRef)).toBe(8);
+    db.prepare("UPDATE family_memberships SET status='inactive' WHERE person_ref=?").run(personRef);
+    expect(()=>repository.reserveUpload(input)).toThrowError(expect.objectContaining({code:'ATTACHMENT_NOT_FOUND'}));
+  });
+
 });

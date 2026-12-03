@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,8 +7,10 @@ import type {
   ProviderInvocationResult
 } from "@family-ai/contracts";
 import { FakeProviderAdapter } from "@family-ai/provider-adapter-sdk";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildGatewayApp } from "../src/app.js";
+import { AttachmentStorage } from "../src/attachmentStorage.js";
+import Database from "better-sqlite3";
 
 const deviceToken = "attachment-routes-bootstrap-device-token";
 const bootstrapHeaders = {
@@ -105,6 +107,7 @@ describe("attachment upload and download routes", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await app.close();
     rmSync(directory, { recursive: true, force: true });
   });
@@ -198,6 +201,89 @@ describe("attachment upload and download routes", () => {
     });
     expect(firstDownload.statusCode).toBe(200);
     expect(firstDownload.rawPayload).toEqual(bytes);
+  });
+
+  async function keyedUpload(bytes:Buffer) {
+    const command={protocolVersion:1,fileName:'synthetic.txt',mediaType:'text/plain',sizeBytes:bytes.length,commandKey:randomUUID(),expectedSha256:sha256(bytes)};
+    const begin=()=>app.inject({method:'POST',url:'/api/v1/attachments/uploads',headers:entryHeaders(personal),payload:command});
+    const first=await begin();expect(first.statusCode,first.body).toBe(201);
+    const ref=first.json().attachmentRef as string;
+    const chunk=()=>app.inject({method:'PUT',url:`/api/v1/attachments/uploads/${encodeURIComponent(ref)}/chunks/0`,headers:{...entryHeaders(personal),'content-type':'application/octet-stream','x-family-ai-chunk-sha256':sha256(bytes),'content-length':String(bytes.length)},payload:bytes});
+    const complete=(hash=sha256(bytes),count=1)=>app.inject({method:'POST',url:`/api/v1/attachments/uploads/${encodeURIComponent(ref)}/complete`,headers:entryHeaders(personal),payload:{protocolVersion:1,sha256:hash,chunkCount:count}});
+    return {command,begin,first,ref,chunk,complete};
+  }
+
+  it('persists keyed create, partial retry and concurrent complete receipts across restart without losing bytes',async()=>{
+    const bytes=Buffer.from('Synthetic durable file.');const upload=await keyedUpload(bytes);
+    expect((await upload.begin()).json()).toEqual(upload.first.json());
+    expect((await upload.complete()).statusCode).toBe(409);
+    const changed=await app.inject({method:'POST',url:'/api/v1/attachments/uploads',headers:entryHeaders(personal),payload:{...upload.command,expectedSha256:'a'.repeat(64)}});expect(changed.statusCode).toBe(409);
+    expect((await upload.chunk()).statusCode).toBe(200);
+    expect((await upload.begin()).json().receivedChunkIndexes).toEqual([0]);
+    const [one,two]=await Promise.all([upload.complete(),upload.complete()]);expect(one.statusCode,one.body).toBe(200);expect(two.statusCode,two.body).toBe(200);expect(two.json()).toEqual(one.json());
+    expect((await upload.complete('a'.repeat(64))).statusCode).toBe(409);expect((await upload.complete(sha256(bytes),2)).statusCode).toBe(409);
+    await app.close();app=await buildGatewayApp({databaseOpenRequest:{intent:'test-create-or-existing',simulate:'gateway-existing'},databasePath,attachmentRoot:join(directory,'attachments'),attachmentQuotaBytes:20000,deviceToken,providerAdapter:provider,mode:'test',now:()=>currentNow});
+    expect((await upload.complete()).json()).toEqual(one.json());expect((await upload.begin()).json().attachmentRef).toBe(upload.ref);
+    const downloaded=await app.inject({url:`/api/v1/attachments/${encodeURIComponent(upload.ref)}`,headers:entryHeaders(personal)});expect(downloaded.statusCode).toBe(200);expect(downloaded.rawPayload).toEqual(bytes);
+    const db=new Database(databasePath);try{expect(db.prepare('SELECT count(*) AS n FROM attachments').get()).toEqual({n:1});expect(db.prepare('SELECT count(*) AS n FROM attachment_upload_command_receipts').get()).toEqual({n:1});db.prepare("UPDATE managed_devices SET status='revoked' WHERE device_ref=(SELECT b.device_ref FROM entry_bindings b JOIN entry_sessions s ON s.entry_binding_ref=b.entry_binding_ref WHERE s.entry_session_ref=?)").run(personal.entrySessionRef);}finally{db.close();}
+    expect((await upload.begin()).statusCode).toBe(403);expect((await upload.complete()).statusCode).toBe(403);
+  });
+
+  it('checks the bound whole-file digest before assembly and recovers from a real storage-await failure',async()=>{
+    const upload=await keyedUpload(Buffer.from('Synthetic retry file.'));expect((await upload.chunk()).statusCode).toBe(200);
+    const spy=vi.spyOn(AttachmentStorage.prototype,'assemble');expect((await upload.complete('a'.repeat(64))).statusCode).toBe(409);expect(spy).not.toHaveBeenCalled();
+    spy.mockRejectedValueOnce(Object.assign(new Error('synthetic storage interruption'),{code:'ATTACHMENT_STORAGE_FAILED'}));expect((await upload.complete()).statusCode).toBe(400);
+    spy.mockRestore();expect((await upload.complete()).statusCode).toBe(200);
+  });
+
+  it('isolates legacy completion attempts with different claimed digests and preserves the valid file',async()=>{
+    const bytes=Buffer.from('Synthetic legacy concurrent hash.');const begun=await beginUpload({fileName:'legacy.txt',mediaType:'text/plain',sizeBytes:bytes.length});const ref=begun.json().attachmentRef as string;
+    const put=await app.inject({method:'PUT',url:`/api/v1/attachments/uploads/${encodeURIComponent(ref)}/chunks/0`,headers:{...entryHeaders(personal),'content-type':'application/octet-stream','x-family-ai-chunk-sha256':sha256(bytes),'content-length':String(bytes.length)},payload:bytes});expect(put.statusCode).toBe(200);
+    const complete=(hash:string)=>app.inject({method:'POST',url:`/api/v1/attachments/uploads/${encodeURIComponent(ref)}/complete`,headers:entryHeaders(personal),payload:{protocolVersion:1,sha256:hash,chunkCount:1}});
+    const [invalid,valid]=await Promise.all([complete('a'.repeat(64)),complete(sha256(bytes))]);expect(invalid.statusCode).toBe(409);expect(valid.statusCode,valid.body).toBe(200);
+    const download=await app.inject({url:`/api/v1/attachments/${encodeURIComponent(ref)}`,headers:entryHeaders(personal)});expect(download.rawPayload).toEqual(bytes);
+  });
+
+  it('serializes shared digest compensation so a failed completion cannot remove a concurrent successful file',async()=>{
+    const bytes=Buffer.from('Synthetic shared completion.');const first=await keyedUpload(bytes),second=await keyedUpload(bytes);expect((await first.chunk()).statusCode).toBe(200);expect((await second.chunk()).statusCode).toBe(200);
+    vi.spyOn(AttachmentStorage.prototype,'validateUtf8Text').mockRejectedValueOnce(Object.assign(new Error('synthetic validation interruption'),{code:'ATTACHMENT_STORAGE_FAILED'}));
+    const [failed,completed]=await Promise.all([first.complete(),second.complete()]);expect(failed.statusCode).toBe(400);expect(completed.statusCode,completed.body).toBe(200);
+    const download=await app.inject({url:`/api/v1/attachments/${encodeURIComponent(second.ref)}`,headers:entryHeaders(personal)});expect(download.statusCode).toBe(200);expect(download.rawPayload).toEqual(bytes);
+    expect((await first.complete()).statusCode).toBe(200);expect((await second.complete()).json()).toEqual(completed.json());
+  });
+
+  it('rechecks the real Entry identity after waiting for a same-digest completion lane',async()=>{
+    const bytes=Buffer.from('Synthetic queued revocation.');const first=await keyedUpload(bytes),second=await keyedUpload(bytes);expect((await first.chunk()).statusCode).toBe(200);expect((await second.chunk()).statusCode).toBe(200);
+    let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>{entered=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
+    const original=AttachmentStorage.prototype.assemble;
+    vi.spyOn(AttachmentStorage.prototype,'assemble').mockImplementationOnce(async function(this:AttachmentStorage,input){const result=await original.call(this,input);entered();await gate;return result;});
+    const firstPending=first.complete();await started;const secondPending=second.complete();
+    const db=new Database(databasePath);try{db.prepare("UPDATE managed_devices SET status='revoked' WHERE device_ref=(SELECT b.device_ref FROM entry_bindings b JOIN entry_sessions s ON s.entry_binding_ref=b.entry_binding_ref WHERE s.entry_session_ref=?)").run(personal.entrySessionRef);}finally{db.close();}release();
+    const results=await Promise.all([firstPending,secondPending]);expect(results.map(result=>result.statusCode)).toEqual([403,403]);
+    const after=new Database(databasePath);try{expect(after.prepare("SELECT count(*) AS n FROM attachments WHERE state='ready'").get()).toEqual({n:0});}finally{after.close();}
+    expect(existsSync(join(directory,'attachments','files',sha256(bytes).slice(0,2),`${sha256(bytes)}.blob`))).toBe(false);
+  });
+
+  it('rechecks membership after final storage await and refuses both completion and cached create after permission loss',async()=>{
+    const bytes=Buffer.from('Synthetic membership revocation.');const upload=await keyedUpload(bytes);expect((await upload.chunk()).statusCode).toBe(200);
+    const original=AttachmentStorage.prototype.validateUtf8Text;
+    vi.spyOn(AttachmentStorage.prototype,'validateUtf8Text').mockImplementation(async function(this:AttachmentStorage,key:string){await original.call(this,key);const db=new Database(databasePath);try{db.prepare("UPDATE family_memberships SET status='inactive' WHERE person_ref=(SELECT owner_person_ref FROM attachments WHERE attachment_ref=?)").run(upload.ref);}finally{db.close();}});
+    expect((await upload.complete()).statusCode).toBeGreaterThanOrEqual(400);expect((await upload.begin()).statusCode).toBeGreaterThanOrEqual(400);
+    const db=new Database(databasePath);try{expect(db.prepare('SELECT state,storage_key FROM attachments WHERE attachment_ref=?').get(upload.ref)).toEqual({state:'uploading',storage_key:null});}finally{db.close();}
+    expect(existsSync(join(directory,'attachments','files',sha256(bytes).slice(0,2),`${sha256(bytes)}.blob`))).toBe(false);
+  });
+
+  it.each(['writeChunk','assemble'] as const)('revokes real device during awaited %s and refuses the final metadata commit',async method=>{
+    const bytes=Buffer.from('Synthetic revocation file.');const upload=await keyedUpload(bytes);
+    if(method==='assemble') expect((await upload.chunk()).statusCode).toBe(200);
+    const original=AttachmentStorage.prototype[method];
+    vi.spyOn(AttachmentStorage.prototype,method).mockImplementation(async function(this:AttachmentStorage,...args:Parameters<typeof original>){
+      const result=await (original as (...args:Parameters<typeof original>)=>ReturnType<typeof original>).apply(this,args);
+      const db=new Database(databasePath);try{db.prepare("UPDATE managed_devices SET status='revoked' WHERE device_ref=(SELECT b.device_ref FROM entry_bindings b JOIN entry_sessions s ON s.entry_binding_ref=b.entry_binding_ref WHERE s.entry_session_ref=?)").run(personal.entrySessionRef);}finally{db.close();}
+      return result;
+    });
+    const result=await (method==='assemble'?upload.complete():upload.chunk());expect(result.statusCode,result.body).toBe(403);
+    const db=new Database(databasePath);try{expect(db.prepare('SELECT state,storage_key FROM attachments WHERE attachment_ref=?').get(upload.ref)).toEqual({state:'uploading',storage_key:null});expect(db.prepare('SELECT count(*) AS n FROM attachment_chunks').get()).toEqual({n:method==='assemble'?1:0});}finally{db.close();}
   });
 
   it("streams, replays, completes, and downloads an owner attachment", async () => {

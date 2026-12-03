@@ -1,0 +1,8 @@
+import {APPROVED_SERVICE_SOURCE} from './approved-source.mjs';
+import {loadSingleKey} from './credentials.mjs';import {streamVendor as streamOpenAI} from './member-proxy.mjs';import {request} from 'node:https';import {SENSENOVA_PROFILE} from './sensenova-profile.mjs';
+export const CENTRAL_SENSENOVA=Object.freeze({routeRef:'route:family-sensenova',credentialRef:'credential:existing-sensenova-service',adapterRef:'adapter:existing-sensenova-service'});
+const SOURCE=APPROVED_SERVICE_SOURCE;
+// Explicit approved service reference, not a Hermes identity/profile selector.
+// The source is fixed server code. No browser/config-controlled path or env name.
+export function createCentralSenseNovaAdapters({read=loadSingleKey}={}){return new Map([[CENTRAL_SENSENOVA.adapterRef,async(binding,{signal}={})=>{if(binding.routeRef!==CENTRAL_SENSENOVA.routeRef||binding.credentialRef!==CENTRAL_SENSENOVA.credentialRef)throw Error('DSH_ROUTE_DENIED');signal?.throwIfAborted();const key=await read(SOURCE);signal?.throwIfAborted();return key;}] ]);}
+export async function* streamApprovedVendor(input){if(input.authorization?.model==='gpt-6.1-sol'){yield* streamOpenAI(input);return;}if(input.authorization?.model!==SENSENOVA_PROFILE.model)throw Error('DSH_ROUTE_DENIED');let req,res;try{res=await new Promise((yes,no)=>{req=request(SENSENOVA_PROFILE.endpoint,{method:'POST',signal:input.signal,maxHeaderSize:16384,headers:{authorization:'Bearer '+input.key,'content-type':'application/json'}},yes);req.on('error',()=>no(Error('upstream_unknown')));req.end(input.body);});if(res.statusCode!==200||!res.headers['content-type']?.includes('text/event-stream'))throw Error('upstream_unknown');for await(const chunk of res)yield chunk;}finally{res?.destroy();req?.destroy();}}

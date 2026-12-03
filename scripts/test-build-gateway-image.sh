@@ -63,6 +63,10 @@ grep -Fq 'RUN chmod -R a+rX /app' "$ROOT_DIR/Dockerfile" \
 grep -Fq 'await import("@family-ai/contracts")' "$ROOT_DIR/Dockerfile" \
   || fail 'runtime image does not verify internal package resolution'
 
+# npm resolves workspace dependencies from manifests present before the install layer.
+awk '/^COPY .*apps\/agent-broker\/package.json apps\/agent-broker\/package.json$/ { broker=1 } /^RUN npm ci$/ { if (!broker) exit 1; checked=1 } END { if (!checked) exit 1 }' "$ROOT_DIR/Dockerfile" \
+  || fail 'broker workspace manifest must precede npm ci'
+
 BROKER_INPUT_REPO="$FIXTURE_ROOT/broker-input-repo"
 mkdir -p "$BROKER_INPUT_REPO/scripts" "$BROKER_INPUT_REPO/apps/agent-broker/src" \
   "$BROKER_INPUT_REPO/apps/agent-broker/runtime" "$BROKER_INPUT_REPO/apps/agent-broker/test"
@@ -112,12 +116,50 @@ SMOKE_DOCKER_LINE="$(grep -n 'command -v docker' "$ROOT_DIR/scripts/ci-compose-s
 [[ "$ARCHIVE_CHECK_LINE" -lt "$SMOKE_DOCKER_LINE" ]] \
   || fail 'archive tampering must fail before Docker availability is consulted'
 
+CACHE_HELPER="$FIXTURE_ROOT/base-cache-helper.sh"
+sed -n '/^resolve_pinned_base_image() {/,/^}/p' "$ROOT_DIR/scripts/build-gateway-image.sh" > "$CACHE_HELPER"
+[[ -s "$CACHE_HELPER" ]] || fail 'pinned base cache helper missing'
+(
+  source "$CACHE_HELPER"
+  CACHE_REF='node:22.23.2-bookworm-slim'
+  CACHE_DIGEST="sha256:$(printf 'a%.0s' {1..64})"
+  CACHE_IMAGE="sha256:$(printf 'b%.0s' {1..64})"
+  CACHE_MARKER="$FIXTURE_ROOT/cache-pull"
+  CACHE_CASE=valid
+  docker() {
+    if [[ "$1" == pull ]]; then
+      [[ "$*" == "pull --platform linux/amd64 $CACHE_REF@$CACHE_DIGEST" ]] || return 1
+      : > "$CACHE_MARKER"
+      [[ "$CACHE_CASE" != pull-fails ]] || return 1
+      if [[ "$CACHE_CASE" == post-pull-invalid ]]; then CACHE_CASE=wrong-arch; else CACHE_CASE=valid; fi
+      return 0
+    fi
+    [[ "$*" == "image inspect $CACHE_REF@$CACHE_DIGEST" ]] || return 1
+    [[ "$CACHE_CASE" != inspect-fails && "$CACHE_CASE" != pull-fails ]] || return 1
+    if [[ "$CACHE_CASE" == malformed-json ]]; then printf 'invalid JSON'; return 0; fi
+    node -e 'const [kind,ref,digest,id]=process.argv.slice(1);process.stdout.write(JSON.stringify([{Id:kind==="bad-id"?"invalid":id,Os:kind==="wrong-os"?"windows":"linux",Architecture:["wrong-arch","post-pull-invalid"].includes(kind)?"arm64":"amd64",RepoDigests:[kind==="wrong-tag"?ref:kind==="wrong-digest"?"node@sha256:"+"c".repeat(64):kind==="wrong-repo"?"other/node@"+digest:"docker.io/library/node@"+digest]}]));' "$CACHE_CASE" "$CACHE_REF" "$CACHE_DIGEST" "$CACHE_IMAGE"
+    [[ "$CACHE_CASE" != inspect-nonzero ]]
+  }
+  [[ "$(resolve_pinned_base_image "$CACHE_REF" "$CACHE_DIGEST" linux/amd64)" == "$CACHE_IMAGE" ]] || fail 'valid digest cache missed'
+  [[ ! -e "$CACHE_MARKER" ]] || fail 'valid cache unnecessarily pulled'
+  for CACHE_CASE in wrong-tag wrong-digest wrong-repo wrong-os wrong-arch bad-id inspect-fails malformed-json inspect-nonzero; do
+    rm -f "$CACHE_MARKER"
+    [[ "$(resolve_pinned_base_image "$CACHE_REF" "$CACHE_DIGEST" linux/amd64)" == "$CACHE_IMAGE" ]] || fail "cache fallback failed: $CACHE_CASE"
+    [[ -f "$CACHE_MARKER" ]] || fail "unverified cache hit: $CACHE_CASE"
+  done
+  CACHE_CASE=post-pull-invalid
+  expect_failure '' resolve_pinned_base_image "$CACHE_REF" "$CACHE_DIGEST" linux/amd64
+  CACHE_CASE=pull-fails
+  expect_failure '' resolve_pinned_base_image "$CACHE_REF" "$CACHE_DIGEST" linux/amd64
+)
+
 CAPABILITY_DIR="$FIXTURE_ROOT/capability"
 mkdir -m 700 "$CAPABILITY_DIR"
 cp "$ROOT_DIR/scripts/gateway-schema-capabilities.mjs" "$CAPABILITY_DIR/validator.mjs"
 cp "$ROOT_DIR/scripts/gateway-schema-capabilities.json" "$CAPABILITY_DIR/schema.json"
 cp "$ROOT_DIR/scripts/gateway-release-capabilities.json" "$CAPABILITY_DIR/release.json"
-printf 'export const MIGRATION_V15 = `fixture`;\n' > "$CAPABILITY_DIR/database.ts"
+CAPABILITY_SCHEMA_HEAD="$(node -p "require(process.argv[1]).schemaHead" "$CAPABILITY_DIR/release.json")"
+printf 'export const MIGRATION_V%s = `fixture`;\n' "$CAPABILITY_SCHEMA_HEAD" > "$CAPABILITY_DIR/database.ts"
 printf '%s\n' \
   'export const MEMBER_CACHE_DATABASE_VERSION = 2;' \
   'export function open(databaseName, indexedDBImpl) {' \

@@ -7,7 +7,7 @@ export interface ConfiguredAgentRuntime {
   agentRef: string;
   displayName: string;
   providerProfileRef: string;
-  providerKind: "fake" | "hermes" | "codex";
+  providerKind: "fake" | "hermes" | "codex" | "dsh";
 }
 
 export interface RuntimeCatalogReconcileOptions {
@@ -241,6 +241,7 @@ export class AgentManagementRepository {
        FROM agents a
        JOIN agent_runtime_bindings rb ON rb.agent_ref = a.agent_ref
        WHERE rb.status = ?
+         AND NOT EXISTS (SELECT 1 FROM provider_profiles pp WHERE pp.provider_profile_ref=rb.provider_profile_ref AND pp.provider_kind='dsh')
        ORDER BY a.agent_ref`
     ).all(active) as Array<Record<string, unknown>>;
     return rows.map((row) => ({
@@ -263,10 +264,10 @@ export class AgentManagementRepository {
     personRef: string
   ): MemberMounts {
     this.requireConfigurableMember(familyRef, personRef);
-    return this.memberMounts(personRef);
+    return this.memberMounts(personRef, true);
   }
 
-  private memberMounts(personRef: string): MemberMounts {
+  private memberMounts(personRef: string, includeFederationOnly = false): MemberMounts {
     const rows = this.db.prepare(
       `SELECT aa.assignment_ref, aa.agent_ref, a.display_name, aa.provider_profile_ref, aa.is_default
        FROM assistant_assignments aa
@@ -277,6 +278,7 @@ export class AgentManagementRepository {
         AND rb.status = ?
        WHERE aa.person_ref = ? AND aa.status = ?
          AND aa.agent_ref NOT IN ('agent:hermes-jarvis', 'agent:codex-cli')
+         ${includeFederationOnly ? '' : "AND NOT EXISTS (SELECT 1 FROM provider_profiles pp WHERE pp.provider_profile_ref=aa.provider_profile_ref AND pp.provider_kind='dsh')"}
        ORDER BY aa.effective_from, aa.assignment_ref`
     ).all(active, personRef, active) as Array<Record<string, unknown>>;
     const mountedAgents = rows.map((row) => ({
@@ -297,6 +299,7 @@ export class AgentManagementRepository {
 
   requireActiveMount(personRef: string, agentRef: string): ActiveAgentMount {
     this.requirePersonalAgent(agentRef);
+    this.requireNativeChatAgent(agentRef);
     const row = this.db.prepare(
       `SELECT aa.assignment_ref, aa.agent_ref, a.display_name, aa.provider_profile_ref
        FROM assistant_assignments aa
@@ -401,7 +404,7 @@ export class AgentManagementRepository {
     options: MemberAgentMutationOptions = {}
   ): void {
     this.db.transaction(() => {
-      if (input.agentRef !== null) this.requirePersonalAgent(input.agentRef);
+      if (input.agentRef !== null) { this.requirePersonalAgent(input.agentRef); this.requireNativeChatAgent(input.agentRef); }
       this.requireMutationMember(input.familyRef, input.personRef, options);
       if (input.agentRef !== null) {
         const runtime = this.runtimeForAgent(input.agentRef);
@@ -542,6 +545,14 @@ export class AgentManagementRepository {
        WHERE person_ref = ? AND agent_ref = ? AND provider_profile_ref = ? AND status = ?`
     ).get(personRef, agentRef, providerProfileRef, active);
     if (!mounted) throw this.agentNotMounted();
+  }
+
+  private requireNativeChatAgent(agentRef: string): void {
+    const row = this.db.prepare(`SELECT 1 FROM agent_runtime_bindings rb
+      JOIN provider_profiles pp ON pp.provider_profile_ref=rb.provider_profile_ref
+      WHERE rb.agent_ref=? AND pp.provider_kind='dsh'`).get(agentRef);
+    if (row) throw new GatewayDomainError('DSH_FEDERATION_ONLY', 409, 'conflict', false,
+      '此 DSH 助手目前仅支持 Canvas，不能用于普通聊天或设为默认助手。');
   }
 
   private requirePersonalAgent(agentRef: string): void {

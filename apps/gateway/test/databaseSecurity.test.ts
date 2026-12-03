@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
+import { DomainEventStore } from "../src/domainEvents.js";
 import {
   openGatewayDatabase,
   type GatewayDatabase,
@@ -26,6 +27,14 @@ import {
 import type { DatabaseSecurityHooks } from "../src/databaseSecurity.js";
 import {
   validateImmutableGatewayV15DatabaseForTest,
+  validateImmutableGatewayV17Database,
+  validateImmutableGatewayV18Database,
+  validateImmutableGatewayV19Database,
+  validateImmutableGatewayV20Database,
+  validateImmutableGatewayV21Database,
+  validateImmutableGatewayV22Database,
+  validateImmutableGatewayV23Database,
+  validateImmutableGatewayRecoveryDatabase,
   type ImmutableGatewayV15ValidationInput
 } from "../src/databaseSecurity.js";
 
@@ -52,7 +61,7 @@ describe("secure Gateway database intents", () => {
     return join(directory, "gateway.sqlite");
   };
 
-  const createFixture = (path: string, version: 10 | 13 | 14 | 15): void => {
+  const createFixture = (path: string, version: 10 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23): void => {
     const opened = openWithIntent(path, {
       intent: "test-create-or-existing",
       simulate: "migrate-create-or-existing",
@@ -100,6 +109,85 @@ describe("secure Gateway database intents", () => {
       expectedDatabaseIdentity: { dev: database.dev, ino: database.ino }
     };
   };
+
+  it("pins current V23 and refuses exact V19 before migration without weakening historical validation", () => {
+    const path=prepareDirectory();createFixture(path,19);
+    const oldProof=immutableProof(path);
+    try {expect(()=>validateImmutableGatewayV19Database(oldProof)).not.toThrow();expect(()=>validateImmutableGatewayV20Database(oldProof)).toThrow('GATEWAY_DATABASE_SCHEMA_INVALID');}
+    finally {closeSync(oldProof.databaseProofFd);closeSync(oldProof.parentProofFd);}
+    expect(()=>openWithIntent(path,{intent:'test-create-or-existing',simulate:'gateway-existing'})).toThrow('GATEWAY_DATABASE_SCHEMA_INVALID');
+    const migrated=openWithIntent(path,{intent:'migrate-create-or-existing'});migrated.close();
+    const currentProof=immutableProof(path);
+    try {expect(()=>validateImmutableGatewayV23Database(currentProof)).not.toThrow();expect(()=>validateImmutableGatewayRecoveryDatabase(currentProof)).not.toThrow();expect(()=>validateImmutableGatewayV21Database(currentProof)).toThrow("GATEWAY_DATABASE_SCHEMA_INVALID");expect(()=>validateImmutableGatewayV19Database(currentProof)).toThrow('GATEWAY_DATABASE_SCHEMA_INVALID');}
+    finally {closeSync(currentProof.databaseProofFd);closeSync(currentProof.parentProofFd);}
+  });
+
+  it("migrates the actual production V21 boundary to V23 without changing existing business rows", () => {
+    const path=prepareDirectory();createFixture(path,21);
+    const before=new Database(path,{readonly:true});const families=before.prepare("SELECT * FROM families").all();before.close();
+    const migrated=openWithIntent(path,{intent:"migrate-create-or-existing"});
+    expect(migrated.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({version:23});
+    expect(migrated.prepare("SELECT * FROM families").all()).toEqual(families);
+    expect(migrated.prepare("SELECT COUNT(*) AS count FROM admin_password_accounts").get()).toEqual({count:0});migrated.close();
+  });
+
+  it("validates V22 credentials schema exactly and permits a tested metadata-only rollback to V21", () => {
+    const path=prepareDirectory();createFixture(path,22);
+    const raw=new Database(path);
+    raw.exec("ALTER TABLE admin_password_accounts ADD COLUMN unexpected TEXT");raw.close();
+    const tampered=immutableProof(path);
+    try {expect(()=>validateImmutableGatewayV22Database(tampered)).toThrow("GATEWAY_DATABASE_SCHEMA_INVALID");}
+    finally {closeSync(tampered.databaseProofFd);closeSync(tampered.parentProofFd);}
+    const rollback=new Database(path);
+    rollback.transaction(()=>{rollback.exec("DROP TABLE admin_password_accounts; DROP TABLE admin_login_throttle; DELETE FROM schema_migrations WHERE version=22;");})();rollback.close();
+    const old=immutableProof(path);
+    try {expect(()=>validateImmutableGatewayV21Database(old)).not.toThrow();expect(()=>validateImmutableGatewayRecoveryDatabase(old)).not.toThrow();}
+    finally {closeSync(old.databaseProofFd);closeSync(old.parentProofFd);}
+  });
+
+  it("pins V18 immutable validation while retaining the historical V17 boundary", () => {
+    const path = prepareDirectory();
+    createFixture(path, 18);
+    const input = immutableProof(path);
+    try {
+      expect(() => validateImmutableGatewayV18Database(input)).not.toThrow();
+      expect(() => validateImmutableGatewayV17Database(input)).toThrow("GATEWAY_DATABASE_SCHEMA_INVALID");
+    } finally {
+      closeSync(input.databaseProofFd);
+      closeSync(input.parentProofFd);
+    }
+  });
+
+  it("retains exact historical V17 validation without accepting it as V18", () => {
+    const path = prepareDirectory();
+    createFixture(path, 17);
+    const input = immutableProof(path);
+    try {
+      expect(() => validateImmutableGatewayV17Database(input)).not.toThrow();
+      expect(() => validateImmutableGatewayV18Database(input)).toThrow("GATEWAY_DATABASE_SCHEMA_INVALID");
+    } finally {
+      closeSync(input.databaseProofFd);
+      closeSync(input.parentProofFd);
+    }
+  });
+
+  it("accepts retained V17 Gateway event and cursor schema only after exact V23 migration", () => {
+    const path = prepareDirectory();
+    const old = openWithIntent(path, {
+      intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit: 17
+    });
+    new DomainEventStore(old);
+    old.close();
+    const migrated = openWithIntent(path, { intent: "migrate-create-or-existing" });
+    expect(migrated.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 23 });
+    expect(migrated.prepare("SELECT name FROM sqlite_master WHERE name = 'device_sync_cursors'").get())
+      .toEqual({ name: "device_sync_cursors" });
+    migrated.close();
+    const existing = openWithIntent(path, { intent: "gateway-existing" });
+    existing.close();
+    const provision = openWithIntent(path, { intent: "provision-existing" });
+    provision.close();
+  });
 
   const matchingBigIntDescriptors = (proofDescriptor: number): number[] => {
     const proof = fstatSync(proofDescriptor, { bigint: true });
@@ -188,13 +276,13 @@ describe("secure Gateway database intents", () => {
     expect(existsSync(path)).toBe(false);
   });
 
-  it("allows only migrate intent to create exact V15 with protected modes and no sidecars", () => {
+  it("allows only migrate intent to create exact V23 with protected modes and no sidecars", () => {
     const path = prepareDirectory();
     const lease = openWithIntent(path, { intent: "migrate-create-or-existing" });
     expect(lease.intent).toBe("migrate-create-or-existing");
     expect(lease.database).toBe(lease);
     expect(lease.prepare("SELECT MAX(version) AS version FROM schema_migrations").get())
-      .toEqual({ version: 15 });
+      .toEqual({ version: 23 });
     expect(statSync(directory).mode & 0o777).toBe(0o700);
     expect(statSync(path).mode & 0o777).toBe(0o600);
     lease.close();
@@ -207,6 +295,19 @@ describe("secure Gateway database intents", () => {
     expect(() => openWithIntent(missing, { intent: "provision-existing" }))
       .toThrow("GATEWAY_DATABASE_INVALID");
     expect(existsSync(missing)).toBe(false);
+  });
+
+  it.each(["gateway-existing", "provision-existing"] as const)("rejects exact historical V16 for %s until migrated", (intent) => {
+    const path = prepareDirectory();
+    createFixture(path, 16);
+    const before = readFileSync(path);
+    expect(() => openWithIntent(path, { intent })).toThrow("GATEWAY_DATABASE_SCHEMA_INVALID");
+    expect(readFileSync(path)).toEqual(before);
+    expect(readdirSync(directory).filter(name => name.startsWith("gateway.sqlite-"))).toEqual([]);
+    const migrated = openWithIntent(path, { intent: "migrate-create-or-existing" });
+    migrated.close();
+    const current = openWithIntent(path, { intent });
+    current.close();
   });
 
   it("rejects V14 Gateway open before WAL or database mutation", () => {
@@ -237,12 +338,12 @@ describe("secure Gateway database intents", () => {
     verification.close();
   }, 20_000);
 
-  it("accepts the exact legacy V10 shape only for one controlled migration to V15", () => {
+  it("accepts the exact legacy V10 shape only for one controlled migration to V23", () => {
     const path = prepareDirectory();
     createFixture(path, 10);
     const lease = openWithIntent(path, { intent: "migrate-create-or-existing" });
     expect(lease.prepare("SELECT MAX(version) AS version FROM schema_migrations").get())
-      .toEqual({ version: 15 });
+      .toEqual({ version: 23 });
     lease.close();
     expect(readdirSync(directory).filter((name) => name.startsWith("gateway.sqlite-") || name.endsWith("-journal")))
       .toEqual([]);
@@ -264,7 +365,7 @@ describe("secure Gateway database intents", () => {
       .toEqual([]);
   }, 30_000);
 
-  it("rolls back the complete V14-to-V15 migration when the exclusive commit faults", () => {
+  it("rolls back the complete V14-to-V23 migration when the exclusive commit faults", () => {
     const path = prepareDirectory();
     createFixture(path, 14);
 
@@ -287,7 +388,7 @@ describe("secure Gateway database intents", () => {
     expect(existsSync(`${path}-journal`)).toBe(false);
   }, 30_000);
 
-  it.each([14, 15] as const)(
+  it.each([14, 15, 16, 17, 18, 19] as const)(
     "rejects a non-exact V%d production migration schema before mutation",
     (version) => {
       const path = prepareDirectory();
@@ -314,7 +415,7 @@ describe("secure Gateway database intents", () => {
     "rejects a pre-existing %s sidecar without changing database bytes",
     (kind) => {
       const path = prepareDirectory();
-      createFixture(path, 15);
+      createFixture(path, 23);
       const before = readFileSync(path);
       writeFileSync(`${path}-${kind}`, "hostile-sidecar", { mode: 0o600 });
       expect(() => openWithIntent(path, { intent: "gateway-existing" }))
@@ -326,7 +427,7 @@ describe("secure Gateway database intents", () => {
 
   it("rejects a recovery marker and invalid test-intent combinations", () => {
     const path = prepareDirectory();
-    createFixture(path, 15);
+    createFixture(path, 23);
     mkdirSync(join(directory, ".gateway.sqlite.wal-recovery"), { mode: 0o700 });
     expect(() => openWithIntent(path, { intent: "gateway-existing" }))
       .toThrow("GATEWAY_DATABASE_INVALID");
@@ -339,7 +440,7 @@ describe("secure Gateway database intents", () => {
 
   it("holds an independent database proof descriptor through inspection, writable open and lease", () => {
     const path = prepareDirectory();
-    createFixture(path, 15);
+    createFixture(path, 23);
     const observed = new Map<string, number>();
 
     const lease = openGatewayDatabase(
@@ -367,7 +468,7 @@ describe("secure Gateway database intents", () => {
     "closes every held descriptor across 50 readonly-to-writable %s transition failures",
     (failureKind) => {
       const path = prepareDirectory();
-      createFixture(path, 15);
+      createFixture(path, 23);
       const replacementPath = join(directory, "replacement.sqlite");
       const originalPath = join(directory, "original.sqlite");
       if (failureKind === "path") createFixture(replacementPath, 15);
@@ -419,7 +520,7 @@ describe("secure Gateway database intents", () => {
 
   it("uses fixed production 1000:1000 ownership and test-only injected uid/gid expectations", () => {
     const path = prepareDirectory();
-    createFixture(path, 15);
+    createFixture(path, 23);
     const uid = process.getuid();
     const gid = process.getgid();
     const currentIds: DatabaseSecurityHooks = {

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   actorContextSchema,
   canvasWorkflowIntegrationResponseSchema,
@@ -9,6 +9,8 @@ import {
   type ExecutionLink,
   type FamilyWorkToCanvas
 } from "@family-ai/contracts";
+import { canonicalIntegrationJson, workAuthorizationVerifyRequestSchema } from "@family-ai/contracts";
+import type { FederationRepository } from "./federationRepository.js";
 import type { AttachmentRepository } from "./attachmentRepository.js";
 import type { ChatWorkDomainRepository } from "./chatWorkDomain.js";
 import { GatewayDomainError } from "./service.js";
@@ -18,10 +20,12 @@ export interface CanvasWorkflowClient {
   createFamilyWorkflow(input: {
     actor: ActorContext;
     work: FamilyWorkToCanvas;
+    authorizationRef?: string;
   }): Promise<CanvasWorkflowIntegrationResponse>;
   revokeFamilyWorkflow(input: {
     actor: ActorContext;
     workflowId: string;
+    authorizationRef?: string;
   }): Promise<void>;
 }
 
@@ -49,16 +53,22 @@ export class HttpCanvasWorkflowClient implements CanvasWorkflowClient {
   async createFamilyWorkflow(input: {
     actor: ActorContext;
     work: FamilyWorkToCanvas;
+    authorizationRef?: string;
   }): Promise<CanvasWorkflowIntegrationResponse> {
+    this.requireAuthorization(input.authorizationRef);
+    const started=Date.now();
+    const diagnose=(outcome:'response'|'transport_failed',status?:number)=>{try{console.info(JSON.stringify({event:'family_canvas_create_callback',requestId:input.actor.requestId,workHash:createHash('sha256').update(input.work.sourceWork.id).digest('hex').slice(0,24),elapsedMs:Date.now()-started,budgetMs:25000,outcome,...(status===undefined?{}:{status})}));}catch{/* Diagnostics do not alter the command result. */}};
     let response: Response;
     try {
       response = await fetch(new URL("/api/v1/integrations/family-workflows", this.baseUrl), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(input),
-        signal: AbortSignal.timeout(10_000)
+        redirect: "error",
+        headers: { "Content-Type": "application/json", "X-Family-Authorization-Ref": input.authorizationRef! },
+        body: JSON.stringify({ actor: input.actor, work: input.work }),
+        signal: AbortSignal.timeout(25_000)
       });
     } catch {
+      diagnose('transport_failed');
       throw new GatewayDomainError(
         "CANVAS_INTEGRATION_UNAVAILABLE",
         503,
@@ -67,6 +77,7 @@ export class HttpCanvasWorkflowClient implements CanvasWorkflowClient {
         "超级画板暂时不可用，请稍后重试。"
       );
     }
+    diagnose('response',response.status);
     let payload: unknown;
     try {
       payload = await response.json();
@@ -102,7 +113,9 @@ export class HttpCanvasWorkflowClient implements CanvasWorkflowClient {
   async revokeFamilyWorkflow(input: {
     actor: ActorContext;
     workflowId: string;
+    authorizationRef?: string;
   }): Promise<void> {
+    this.requireAuthorization(input.authorizationRef);
     let response: Response;
     try {
       response = await fetch(
@@ -112,8 +125,9 @@ export class HttpCanvasWorkflowClient implements CanvasWorkflowClient {
         ),
         {
           method: "DELETE",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(input.actor),
+          redirect: "error",
+          headers: { "Content-Type": "application/json", "X-Family-Authorization-Ref": input.authorizationRef! },
+          body: JSON.stringify({ actor: input.actor }),
           signal: AbortSignal.timeout(10_000)
         }
       );
@@ -136,6 +150,12 @@ export class HttpCanvasWorkflowClient implements CanvasWorkflowClient {
       );
     }
   }
+
+  private requireAuthorization(reference: string | undefined): void {
+    if (!workAuthorizationVerifyRequestSchema.shape.authorizationRef.safeParse(reference).success) {
+      throw new GatewayDomainError("WORK_AUTHORIZATION_INVALID", 403, "permission", false, "当前工作授权无效。");
+    }
+  }
 }
 
 
@@ -144,7 +164,8 @@ export class WorkExecutionLinkService {
     private readonly repository: ChatWorkDomainRepository,
     private readonly attachments: AttachmentRepository,
     private readonly canvas: CanvasWorkflowClient,
-    private readonly now: () => Date = () => new Date()
+    private readonly now: () => Date = () => new Date(),
+    private readonly authorizations?: FederationRepository
   ) {}
 
   private actorContext(input: {
@@ -184,6 +205,7 @@ export class WorkExecutionLinkService {
     agentRef: string;
     workConversationRef: string;
     command: CreateExecutionLinkRequest;
+    entrySessionRef?: string;
   }): Promise<ExecutionLink> {
     const work = this.repository.getWorkConversation(
       input.personRef,
@@ -230,10 +252,9 @@ export class WorkExecutionLinkService {
       sourceSequence: work.lastSequence,
       idempotencyKey: input.command.idempotencyKey
     });
-    const result = await this.canvas.createFamilyWorkflow({
-      actor: this.actorContext(input),
-      work: packagePayload
-    });
+    const actor = this.actorContext(input);
+    const authorizationRef = this.authorization(input.entrySessionRef, input.workConversationRef, "create", { actor, work: packagePayload }, work.lastSequence);
+    const result = await this.canvas.createFamilyWorkflow({ actor, work: packagePayload, ...(authorizationRef ? { authorizationRef } : {}) });
     return this.repository.createExecutionLink({
       personRef: input.personRef,
       agentRef: input.agentRef,
@@ -264,6 +285,7 @@ export class WorkExecutionLinkService {
     agentRef: string;
     workConversationRef: string;
     linkRef: string;
+    entrySessionRef?: string;
   }): Promise<ExecutionLink> {
     const link = this.repository.listExecutionLinks(
       input.personRef,
@@ -280,10 +302,21 @@ export class WorkExecutionLinkService {
       );
     }
     if (link.status === "revoked") return link;
-    await this.canvas.revokeFamilyWorkflow({
-      actor: this.actorContext(input),
-      workflowId: link.externalResource.id
-    });
+    const actor = this.actorContext(input);
+    const work = this.repository.getWorkConversation(input.personRef, input.agentRef, input.workConversationRef)!;
+    const authorizationRef = this.authorization(input.entrySessionRef, input.workConversationRef, "revoke", { actor, workflowId: link.externalResource.id }, work.lastSequence);
+    await this.canvas.revokeFamilyWorkflow({ actor, workflowId: link.externalResource.id, ...(authorizationRef ? { authorizationRef } : {}) });
     return this.repository.revokeExecutionLink(input);
+  }
+
+  private authorization(entrySessionRef: string | undefined, workRef: string, operation: "create" | "revoke", payload: unknown, sourceSequence: number): string | undefined {
+    // Custom in-process clients are test ports; the HTTP client always requires proof.
+    if (!this.authorizations) return undefined;
+    if (!entrySessionRef) throw new GatewayDomainError("WORK_AUTHORIZATION_INVALID", 403, "permission", false, "当前工作授权无效。");
+    try {
+      return this.authorizations.issueWorkAuthorization({ entrySessionRef, workRef, operation, payloadHash: createHash("sha256").update(canonicalIntegrationJson(payload)).digest("hex"), sourceSequence }).authorizationRef;
+    } catch {
+      throw new GatewayDomainError("WORK_AUTHORIZATION_INVALID", 403, "permission", false, "当前工作授权无效。");
+    }
   }
 }

@@ -1,3 +1,4 @@
+import {CHAT_INVOCATION_TOTAL_MS} from "@family-ai/provider-adapter-sdk";
 import {
   PROTOCOL_VERSION,
   providerInvocationRequestSchema,
@@ -276,7 +277,7 @@ export class ChatWorkMessageService {
           externalSessionRef: turn.externalSessionRef
         }),
         attachments,
-        timeoutMs: 120000
+        timeoutMs: CHAT_INVOCATION_TOTAL_MS
       });
 
       let providerAdapter: ProviderAdapter;

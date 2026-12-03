@@ -27,6 +27,28 @@ const publicProblemSchema = z
   ])
   .nullable();
 
+export const agentHealthStatusSchema = z.enum(["online", "degraded", "offline", "unknown"]);
+export const recentAgentInvocationSchema = z.object({
+  status: z.enum(["none", "succeeded", "failed"]),
+  completedAt: timestampSchema.nullable(),
+  errorCode: z.enum(["PROVIDER_TIMEOUT", "PROVIDER_UNAVAILABLE", "PROVIDER_RESPONSE_INVALID", "PROVIDER_CANCELLED", "PROVIDER_SESSION_NOT_FOUND"]).nullable(),
+  publicError: z.enum(["调用超时。", "调用暂不可用。", "调用结果无效。", "调用已取消。", "调用会话已失效。", "最近一次调用失败。"]).nullable(),
+  source: z.literal("gateway_invocation_history")
+}).strict().refine(value => {
+  if (value.status === "none") return value.completedAt === null && value.errorCode === null && value.publicError === null;
+  if (value.completedAt === null) return false;
+  if (value.status === "succeeded") return value.errorCode === null && value.publicError === null;
+  const errors = { PROVIDER_TIMEOUT: "调用超时。", PROVIDER_UNAVAILABLE: "调用暂不可用。", PROVIDER_RESPONSE_INVALID: "调用结果无效。", PROVIDER_CANCELLED: "调用已取消。", PROVIDER_SESSION_NOT_FOUND: "调用会话已失效。" };
+  return value.publicError === (value.errorCode === null ? "最近一次调用失败。" : errors[value.errorCode]);
+}, { message: "Invocation evidence must match its outcome" });
+
+export const recentAgentFailureSchema = z.object({
+  completedAt: timestampSchema,
+  errorCode: z.enum(["PROVIDER_TIMEOUT", "PROVIDER_UNAVAILABLE", "PROVIDER_RESPONSE_INVALID", "PROVIDER_CANCELLED", "PROVIDER_SESSION_NOT_FOUND"]).nullable(),
+  publicError: z.enum(["调用超时。", "调用暂不可用。", "调用结果无效。", "调用已取消。", "调用会话已失效。", "最近一次调用失败。"]),
+  source: z.literal("gateway_invocation_history")
+}).strict().refine(value => recentAgentInvocationSchema.safeParse({ ...value, status: "failed" }).success);
+
 export const agentCatalogItemSchema = z
   .object({
     agentRef: agentRefSchema,
@@ -35,7 +57,11 @@ export const agentCatalogItemSchema = z
     statusLabel: agentStatusLabelSchema,
     activeTurnCount: z.number().int().nonnegative(),
     lastCheckedAt: timestampSchema,
-    publicProblem: publicProblemSchema
+    publicProblem: publicProblemSchema,
+    healthStatus: agentHealthStatusSchema.optional(),
+    healthCheckedAt: timestampSchema.nullable().optional(),
+    recentInvocation: recentAgentInvocationSchema.optional(),
+    lastFailure: recentAgentFailureSchema.nullable().optional()
   })
   .strict();
 

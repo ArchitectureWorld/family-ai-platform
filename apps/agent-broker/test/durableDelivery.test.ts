@@ -1,0 +1,30 @@
+import {it,expect} from 'vitest';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {DurableDelivery} from '../src/durableDelivery.js';
+it('keeps scoped intent immutable and unknown until exact durable evidence exists',()=>{
+ const root=mkdtempSync(join(tmpdir(),'broker-delivery-'));
+ try {const store=new DurableDelivery(root);const request={protocolVersion:1,product:'family',actorContextRef:'actor-context:test',agentRef:'agent:hermes-zzh',localSessionRef:'local-session:test',invocationRef:'invocation:test',correlationRef:'correlation:test',prompt:'hello',timeoutMs:2000,resultPersistence:'durable-v1'} as const;
+ const intent=store.create(request,'a'.repeat(64));expect(store.recover({...request,requestSha256:'a'.repeat(64)})).toBeNull();expect(()=>store.create({...request,prompt:'different'},'a'.repeat(64))).toThrow();expect(intent.requestSha256).toBe('a'.repeat(64));
+ } finally {rmSync(root,{recursive:true,force:true});}
+});
+import {writeFileSync,readFileSync,symlinkSync,unlinkSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+const runtime=fileURLToPath(new URL('../runtime/',import.meta.url));
+const request={protocolVersion:1,product:'family',actorContextRef:'actor-context:test',agentRef:'agent:hermes-zzh',localSessionRef:'local-session:test',invocationRef:'invocation:test',correlationRef:'correlation:test',prompt:'hello',timeoutMs:2000,resultPersistence:'durable-v1'} as const;
+function fixture(){const root=mkdtempSync(join(tmpdir(),'broker-delivery-'));const store=new DurableDelivery(root);const intent=store.create(request,'a'.repeat(64));const query={...request,requestSha256:'a'.repeat(64)};return {root,store,intent,query};}
+function commit(intent:unknown){const result=spawnSync('python3',['-c',`import sys,json;sys.path.insert(0,sys.argv[1]);from native_delivery import commit;i=json.loads(sys.argv[2]);commit(i,{k:i[k] for k in ('actorContextRef','product','agentRef','localSessionRef')},{k:i[k] for k in ('invocationRef','correlationRef')},'hermes-native-'+'1'*32,'exact original output',worker_proof='tool-free-v1')`,runtime,JSON.stringify(intent)],{encoding:'utf8'});expect(result.status,result.stderr).toBe(0);}
+it('recovers exact worker receipt after process exit without stdout and refuses mismatched scopes or hash',()=>{const f=fixture();try{commit(f.intent);const result=f.store.recover(f.query);expect(result?.output).toBe('exact original output');expect(f.store.recover({...f.query,requestSha256:'b'.repeat(64)})).toBeNull();expect(f.store.recover({...f.query,actorContextRef:'actor-context:other'})).toBeNull();expect(f.store.recover({...f.query,timeoutMs:3000})).toBeNull();f.store.terminal(f.intent,result!);expect(f.store.recover(f.query)).toEqual(result);}finally{rmSync(f.root,{recursive:true,force:true});}});
+it('durable fences survive success and corruption or symlinks never expose results',()=>{const f=fixture();try{commit(f.intent);const path=join(f.intent.directory,'success.json');const valid=readFileSync(path,'utf8');writeFileSync(path,valid.slice(0,30));expect(f.store.recover(f.query)).toBeNull();writeFileSync(path,valid.replace('exact original output','tampered output'));expect(f.store.recover(f.query)).toBeNull();writeFileSync(path,valid);f.store.fence(f.intent);expect(f.store.recover(f.query)).toBeNull();unlinkSync(path);symlinkSync('/etc/passwd',path);expect(f.store.recover(f.query)).toBeNull();}finally{rmSync(f.root,{recursive:true,force:true});}});
+it('rejects success while its worker process is still alive',()=>{const f=fixture();try{commit(f.intent);const path=join(f.intent.directory,'success.json');const receipt=JSON.parse(readFileSync(path,'utf8'));receipt.workerPid=process.pid;writeFileSync(path,JSON.stringify(receipt));expect(f.store.recover(f.query)).toBeNull();}finally{rmSync(f.root,{recursive:true,force:true});}});
+import {spawn} from 'node:child_process';
+it('worker crash after fsynced receipt before result stdout leaves exact recoverable evidence',async()=>{const f=fixture();try{
+ const child=spawn('python3',['-u','-c',`import sys,json,time;sys.path.insert(0,sys.argv[1]);from native_delivery import commit;i=json.loads(sys.argv[2]);commit(i,{k:i[k] for k in ('actorContextRef','product','agentRef','localSessionRef')},{k:i[k] for k in ('invocationRef','correlationRef')},'hermes-native-'+'1'*32,'original after crash',worker_proof='tool-free-v1');print('receipt_committed',file=sys.stderr,flush=True);time.sleep(30)`,runtime,JSON.stringify(f.intent)],{stdio:['ignore','pipe','pipe']});
+ let stdout='';child.stdout.on('data',c=>stdout+=String(c));await new Promise<void>((resolve,reject)=>{child.stderr.once('data',()=>resolve());child.once('error',reject);child.once('exit',()=>reject(Error('worker exited before fixture stage')));});
+ expect(f.store.recover(f.query)).toBeNull();const exited=new Promise<void>(resolve=>child.once('exit',()=>resolve()));child.kill('SIGKILL');await exited;
+ expect(stdout).toBe('');expect(f.store.recover(f.query)?.output).toBe('original after crash');expect(new DurableDelivery(f.root).recover(f.query)).toEqual(f.store.recover(f.query));
+ }finally{rmSync(f.root,{recursive:true,force:true});}});
+it('terminal cancellation is immutable even when a success receipt exists',()=>{const f=fixture();try{commit(f.intent);const success=f.store.recover(f.query)!;const cancelled={...success,status:'cancelled' as const,output:'cancelled'};f.store.terminal(f.intent,cancelled);expect(f.store.recover(f.query)).toEqual(cancelled);expect(()=>f.store.terminal(f.intent,success)).toThrow();expect(f.store.recover(f.query)).toEqual(cancelled);}finally{rmSync(f.root,{recursive:true,force:true});}});
+it('old worker receipts without explicit tool-free eligibility remain unknown',()=>{const f=fixture();try{commit(f.intent);const path=join(f.intent.directory,'success.json');const receipt=JSON.parse(readFileSync(path,'utf8'));delete receipt.workerProof;writeFileSync(path,JSON.stringify(receipt));expect(f.store.recover(f.query)).toBeNull();}finally{rmSync(f.root,{recursive:true,force:true});}});

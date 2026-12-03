@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import {
@@ -9,22 +9,19 @@ import {
   sealJson, sha256File, verifySidecar
 } from "./runtime-release-lib.mjs";
 
+import { requireConsumerLock, consumerStage, requireRestoreAdminObservation } from "./runtime-consumer-lock.mjs";
+import { checkStopped as stopped } from "./runtime-stop-live.mjs";
+
 const PREFIX = "RUNTIME_RESTORE_FAILED";
 
-function stopped(evidence, checkAdmissionTtl = false) {
-  if (checkAdmissionTtl && Date.parse(evidence.expiresAt) < Date.now()) throw new Error("STOP_EVIDENCE_EXPIRED");
-  if (evidence.controller.kind === "docker-compose") {
-    const container = JSON.parse(execFileSync("docker", ["inspect", evidence.controller.containerId], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }))[0];
-    if (container.Id !== evidence.controller.containerId || container.Image !== evidence.controller.imageId || container.State?.Running || container.State?.Restarting) throw new Error("STOP_LEASE_LOST");
-  } else {
-    const base = evidence.controller.kind === "systemd-user" ? ["--user"] : [];
-    if (spawnSync("systemctl", [...base, "is-active", "--quiet", evidence.controller.unit]).status === 0) throw new Error("STOP_LEASE_LOST");
-  }
-  if (evidence.expectedBind !== "none") {
-    const port = evidence.expectedBind.split(":").at(-1);
-    const result = spawnSync("ss", ["-H", "-ltn", `sport = :${port}`], { encoding: "utf8" });
-    if (result.status !== 0 || result.stdout.trim()) throw new Error("STOP_LISTENER_REAPPEARED");
-  }
+function persistParent(target) {
+  const parent = dirname(target), expectedParent = statSync(parent);
+  const parentFd = openSync(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const opened = fstatSync(parentFd), current = statSync(parent);
+    if (opened.dev !== expectedParent.dev || opened.ino !== expectedParent.ino || current.dev !== opened.dev || current.ino !== opened.ino) throw new Error("RESTORE_PARENT_DRIFT");
+    fsyncSync(parentFd);
+  } finally { closeSync(parentFd); }
 }
 
 function sqlite(path, expectedSchema) {
@@ -45,6 +42,14 @@ async function main() {
   const recovery = ["--recovery-release-root", "--recovery-instance-output", "--materialization-receipt-output", "--guard-handoff-manifest-output"];
   const args = parseArgs(process.argv.slice(2), { required: ["--scope", "--phase", "--release-id", "--preflight", "--expected-preflight-sha256", "--stop-evidence", "--exchange-capability", "--snapshot", "--target-runtime-root", "--client-rollback-mode", "--receipt"], optional: ["--candidate-manifest", "--committed-exchange-receipt", ...recovery] });
   if (![["formal-production", "candidate-rollback"], ["formal-production", "restore-previous"], ["fixture-rehearsal", "candidate-rollback"], ["fixture-rehearsal", "restore-previous"]].some(([scope, phase]) => args["--scope"] === scope && args["--phase"] === phase)) throw new Error("SCOPE_PHASE_INVALID");
+  if (args["--scope"] === "formal-production") throw new Error("FORMAL_WRITER_SCOPE_UNVERIFIED");
+  if (args["--client-rollback-mode"] === "read-only-recovery") throw new Error("RECOVERY_REENTRY_UNSUPPORTED");
+  const stage = consumerStage("restore");
+  if (!["prepare", "commit"].includes(stage)) throw new Error("RUNTIME_LOCK_CONTEXT_INVALID");
+  const admin = requireRestoreAdminObservation(stage);
+  const targetDb = join(args["--target-runtime-root"], "data", "gateway.sqlite");
+  const parkedDb = join(dirname(args["--target-runtime-root"]), `.parked-${args["--release-id"]}`, "data", "gateway.sqlite");
+  const lock = requireConsumerLock("restore", stage, stage === "prepare" ? [targetDb] : [targetDb, parkedDb]);
   const releaseId = requireSafeId(args["--release-id"], "RELEASE_ID");
   const preflightPath = requireRegular0600(args["--preflight"], "PREFLIGHT");
   const preflightSha = verifySidecar(preflightPath, args["--expected-preflight-sha256"], "PREFLIGHT");
@@ -54,11 +59,16 @@ async function main() {
   const snapshot = requireAbsolute(args["--snapshot"], "SNAPSHOT", { type: "dir", mode: 0o700 });
   const snapshotManifestPath = join(snapshot, "manifest.json");
   const snapshotManifest = sealed(snapshotManifestPath, "SNAPSHOT_MANIFEST");
+  if ((snapshotManifest.manifestKind === "runtime-snapshot-v2" || snapshotManifest.adminBarrierExclusions) && !admin) throw new Error("ADMIN_SNAPSHOT_RESTORE_NOT_IMPLEMENTED");
+  if (admin) admin.snapshot(snapshotManifest, join(snapshot, "payload", "runtime"));
+  if (snapshotManifest.rollbackClientRequired === true) throw new Error("RECOVERY_REENTRY_UNSUPPORTED");
   const target = requireAbsolute(args["--target-runtime-root"], "TARGET_RUNTIME_ROOT", { type: "dir", mode: 0o700 });
-  const receipt = requireAbsolute(args["--receipt"], "RECEIPT", { exists: false });
+  const receiptExists = admin && stage === "commit" && existsSync(args["--receipt"]);
+  const receipt = receiptExists ? requireRegular0600(args["--receipt"], "RECEIPT") : requireAbsolute(args["--receipt"], "RECEIPT", { exists: false });
   if (preflight.scope !== args["--scope"] || preflight.releaseId !== releaseId || evidence.scope !== args["--scope"] || evidence.phase !== args["--phase"] || evidence.releaseId !== releaseId || evidence.expectedPreflightSha256 !== preflightSha || snapshotManifest.releaseId !== releaseId || snapshotManifest.expectedPreflightSha256 !== preflightSha) throw new Error("RESTORE_AUTHORITY_MISMATCH");
   if (target !== preflight.runtime.root || statSync(dirname(target)).dev !== exchange.targetParentDevice || exchange.probeResult !== "exchanged-and-restored") throw new Error("RESTORE_TARGET_MISMATCH");
   const helper = requireAbsolute(exchange.helperPath, "EXCHANGE_HELPER", { type: "file" });
+  if (admin && (admin.authority.operationId !== releaseId || admin.authority.targetRoot !== target || admin.authority.receiptPath !== receipt || admin.authority.preflightSha256 !== preflightSha || admin.authority.snapshotSha256 !== sha256File(snapshotManifestPath) || admin.authority.helperSha256 !== exchange.helperSha256 || admin.authority.runtimeInventorySha256 !== snapshotManifest.runtimeInventorySha256)) throw new Error("ADMIN_RESTORE_AUTHORITY_MISMATCH");
   if (sha256File(helper) !== exchange.helperSha256) throw new Error("EXCHANGE_HELPER_DRIFT");
   const mode = args["--client-rollback-mode"];
   if (mode === "previous-native") {
@@ -76,11 +86,12 @@ async function main() {
     if (existsSync(args["--recovery-instance-output"]) || existsSync(args["--materialization-receipt-output"]) || existsSync(args["--guard-handoff-manifest-output"])) throw new Error("RECOVERY_OUTPUT_MUST_BE_NEW");
     recoveryInputs = { releaseRoot, bundle, template, bundleSha };
   }
+  let candidate = null;
   if (args["--phase"] === "candidate-rollback") {
     if (!args["--candidate-manifest"] || !args["--committed-exchange-receipt"]) throw new Error("CANDIDATE_EXCHANGE_EVIDENCE_REQUIRED");
-    const candidate = sealed(args["--candidate-manifest"], "CANDIDATE_MANIFEST");
+    candidate = sealed(args["--candidate-manifest"], "CANDIDATE_MANIFEST");
     const committed = sealed(args["--committed-exchange-receipt"], "COMMITTED_EXCHANGE_RECEIPT");
-    if (candidate.releaseId !== releaseId || candidate.runtimeInode !== statSync(target).ino || committed.releaseId !== releaseId || committed.direction !== "candidate-activated") throw new Error("CANDIDATE_EXCHANGE_EVIDENCE_INVALID");
+    if (candidate.releaseId !== releaseId || committed.releaseId !== releaseId || committed.direction !== "candidate-activated") throw new Error("CANDIDATE_EXCHANGE_EVIDENCE_INVALID");
   } else if (args["--candidate-manifest"] || args["--committed-exchange-receipt"]) throw new Error("CANDIDATE_EXCHANGE_EVIDENCE_FORBIDDEN");
   stopped(evidence, true);
   const source = requireAbsolute(join(snapshot, "payload", "runtime"), "SNAPSHOT_RUNTIME", { type: "dir" });
@@ -95,29 +106,53 @@ async function main() {
     requireAbsolute(parked, "PARKED_RUNTIME", { type: "dir", mode: 0o700 });
     intent = sealed(intentPath, "EXCHANGE_INTENT");
     if (intent.releaseId !== releaseId || intent.snapshotManifestSha256 !== sha256File(snapshotManifestPath) || intent.helperSha256 !== exchange.helperSha256) throw new Error("RESTORE_INTENT_AUTHORITY_MISMATCH");
-    const targetInode = statSync(target).ino;
+    if (intent.formatVersion !== 2 || intent.manifestKind !== "runtime-exchange-intent-v2" || intent.targetBasename !== basename(target) || intent.parkedBasename !== basename(parked)) throw new Error("RESTORE_INTENT_FORMAT_UNSUPPORTED");
+    const targetStat = statSync(target), parkedStat = statSync(parked);
+    const targetInode = targetStat.ino;
     const parkedInode = statSync(parked).ino;
-    if (targetInode === intent.restoredBeforeInode && parkedInode === intent.targetBeforeInode) exchangeCommitted = true;
-    else if (targetInode !== intent.targetBeforeInode || parkedInode !== intent.restoredBeforeInode) throw new Error("RESTORE_INTENT_INODE_AMBIGUOUS");
+    if (targetStat.dev === intent.restoredBeforeDevice && parkedStat.dev === intent.targetBeforeDevice && targetInode === intent.restoredBeforeInode && parkedInode === intent.targetBeforeInode) exchangeCommitted = true;
+    else if (targetStat.dev !== intent.targetBeforeDevice || parkedStat.dev !== intent.restoredBeforeDevice || targetInode !== intent.targetBeforeInode || parkedInode !== intent.restoredBeforeInode) throw new Error("RESTORE_INTENT_INODE_AMBIGUOUS");
   } else {
+    if (stage !== "prepare") throw new Error("RESTORE_PREPARE_REQUIRED");
+    if (candidate && candidate.runtimeInode !== statSync(target).ino) throw new Error("CANDIDATE_EXCHANGE_EVIDENCE_INVALID");
+    lock.validate();
+  admin?.validate();
     requireAbsolute(parked, "PARKED_RUNTIME", { exists: false });
     copyInventory(source, parked, sourceInventory);
     chmodSync(parked, 0o700);
     fsyncTree(parked);
-    sqlite(join(parked, "data", "gateway.sqlite"), snapshotManifest.schemaVersion);
-    intent = { manifestKind: "runtime-exchange-intent-v1", formatVersion: 1, releaseId, direction: "restore-previous", targetBasename: basename(target), parkedBasename: basename(parked), targetBeforeInode: statSync(target).ino, restoredBeforeInode: statSync(parked).ino, snapshotManifestSha256: sha256File(snapshotManifestPath), helperSha256: exchange.helperSha256 };
+    persistParent(parked);
+    intent = { manifestKind: "runtime-exchange-intent-v2", formatVersion: 2, releaseId, direction: "restore-previous", targetBasename: basename(target), parkedBasename: basename(parked), targetBeforeDevice: statSync(target).dev, restoredBeforeDevice: statSync(parked).dev, targetBeforeInode: statSync(target).ino, restoredBeforeInode: statSync(parked).ino, snapshotManifestSha256: sha256File(snapshotManifestPath), helperSha256: exchange.helperSha256 };
     sealJson(intentPath, intent);
   }
+  if (candidate && candidate.runtimeInode !== intent.targetBeforeInode) throw new Error("CANDIDATE_EXCHANGE_EVIDENCE_INVALID");
+  lock.validate();
+  admin?.validate();
+  if (stage === "prepare") {
+    if (admin) process.stdout.write(`${JSON.stringify({ prepared: true, intentSha256: sha256File(intentPath), operationDigest: admin.operationDigest })}\n`);
+    return;
+  }
+  const restored = exchangeCommitted ? target : parked;
+  if (inventoryDigest(admin ? admin.filtered(restored, inventoryTree(restored)) : inventoryTree(restored)) !== snapshotManifest.runtimeInventorySha256) throw new Error("RESTORE_COPY_DRIFT");
+  sqlite(join(restored, "data", "gateway.sqlite"), snapshotManifest.schemaVersion);
+  let paths = [targetDb, parkedDb];
   if (!exchangeCommitted) {
     stopped(evidence);
-    execFileSync(helper, [target, parked], { stdio: ["ignore", "ignore", "pipe"] });
+    lock.validate();
+  admin?.validate();
+    execFileSync(helper, [target, parked], { stdio: admin ? admin.stdio(lock.stdio(["ignore", "ignore", "pipe"])) : lock.stdio(["ignore", "ignore", "pipe"]) });
+    paths = [parkedDb, targetDb];
   }
-  if (statSync(target).ino !== intent.restoredBeforeInode || statSync(parked).ino !== intent.targetBeforeInode) throw new Error("RESTORE_EXCHANGE_INODE_MISMATCH");
+  lock.validate(paths);
+  admin?.validate();
+  if (statSync(target).dev !== intent.restoredBeforeDevice || statSync(parked).dev !== intent.targetBeforeDevice || statSync(target).ino !== intent.restoredBeforeInode || statSync(parked).ino !== intent.targetBeforeInode) throw new Error("RESTORE_EXCHANGE_INODE_MISMATCH");
+  // Persist the exchange independently of where the receipt is located.
+  persistParent(target);
   sqlite(join(target, "data", "gateway.sqlite"), snapshotManifest.schemaVersion);
   let handoffSha = null;
   if (mode === "read-only-recovery") {
     const { releaseRoot, bundle, template: templatePath, bundleSha } = recoveryInputs;
-    execFileSync("node", [join(dirname(new URL(import.meta.url).pathname), "runtime-rollback-assets.mjs"), "materialize", "--bundle", bundle, "--expected-bundle-sha256", bundleSha, "--release-root", releaseRoot, "--receipt", args["--materialization-receipt-output"]], { stdio: ["ignore", "ignore", "pipe"] });
+    execFileSync("node", [join(dirname(new URL(import.meta.url).pathname), "runtime-rollback-assets.mjs"), "materialize", "--bundle", bundle, "--expected-bundle-sha256", bundleSha, "--release-root", releaseRoot, "--receipt", args["--materialization-receipt-output"]], { stdio: admin ? admin.stdio(lock.stdio(["ignore", "ignore", "pipe"])) : lock.stdio(["ignore", "ignore", "pipe"]) });
     const template = JSON.stringify(readJson(templatePath, "RECOVERY_TEMPLATE"));
     if ((template.match(/\$\{RECOVERY_ASSET_DIR\}/g) ?? []).length !== 1) throw new Error("RECOVERY_TEMPLATE_TOKEN_INVALID");
     const materialized = join(releaseRoot, "recovery", bundleSha);
@@ -128,8 +163,16 @@ async function main() {
     handoffSha = sealJson(handoff, { manifestKind: "rollback-guard-handoff-v1", formatVersion: 1, releaseId, snapshotManifestSha256: sha256File(snapshotManifestPath), materializationReceiptSha256: sha256File(args["--materialization-receipt-output"]), instanceSha256: sha256File(join(instanceOutput, "instance.json")), guardImageId: snapshotManifest.rollbackAssets?.rollback_guard_image_id });
   }
   stopped(evidence);
-  const value = { manifestKind: "runtime-restore-receipt-v1", formatVersion: 1, createdAt: new Date().toISOString(), releaseId, scope: args["--scope"], phase: args["--phase"], clientRollbackMode: mode, snapshotManifestSha256: sha256File(snapshotManifestPath), preflightSha256: preflightSha, stopEvidenceSha256: sha256File(args["--stop-evidence"]), exchangeCapabilitySha256: sha256File(args["--exchange-capability"]), exchangeIntentSha256: sha256File(intentPath), restoredRuntimeInode: statSync(target).ino, parkedRuntimeInode: statSync(parked).ino, runtimeInventorySha256: inventoryDigest(inventoryTree(target)), guardHandoffManifestSha256: handoffSha };
-  process.stdout.write(`${sealJson(receipt, value)}\n`);
+  const value = { manifestKind: "runtime-restore-receipt-v1", formatVersion: 1, createdAt: new Date().toISOString(), releaseId, scope: args["--scope"], phase: args["--phase"], clientRollbackMode: mode, snapshotManifestSha256: sha256File(snapshotManifestPath), preflightSha256: preflightSha, stopEvidenceSha256: sha256File(args["--stop-evidence"]), exchangeCapabilitySha256: sha256File(args["--exchange-capability"]), exchangeIntentSha256: sha256File(intentPath), restoredRuntimeInode: statSync(target).ino, parkedRuntimeInode: statSync(parked).ino, runtimeInventorySha256: inventoryDigest(admin ? admin.filtered(target, inventoryTree(target)) : inventoryTree(target)), ...(admin ? { adminRestoreOperationDigest: admin.operationDigest } : {}), guardHandoffManifestSha256: handoffSha };
+  lock.validate(paths);
+  admin?.validate();
+  let receiptSha;
+  if (receiptExists) {
+    const previous = sealed(receipt, "EXISTING_RESTORE_RECEIPT");
+    if (JSON.stringify(Object.keys(previous).sort()) !== JSON.stringify(Object.keys(value).sort()) || Object.entries(value).some(([key,item]) => key !== "createdAt" && JSON.stringify(previous[key]) !== JSON.stringify(item)) || !Number.isFinite(Date.parse(previous.createdAt))) throw new Error("EXISTING_RECEIPT_MISMATCH");
+    receiptSha = sha256File(receipt);
+  } else receiptSha = sealJson(receipt, value);
+  process.stdout.write(admin ? `${JSON.stringify({ receiptSha256: receiptSha, operationDigest: admin.operationDigest, exchangeIntentSha256: sha256File(intentPath) })}\n` : `${receiptSha}\n`);
 }
 
 main().catch(error => die(PREFIX, error));

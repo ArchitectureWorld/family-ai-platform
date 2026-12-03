@@ -182,9 +182,9 @@ describe("Admin Web API client", () => {
   it("normalizes only the exact approved Agent catalog and strips private fields", async () => {
     const { createAdminApi } = await apiModule();
     const approved = [
-      ["agent:hermes-jarvis", "朱宁", "idle", "空闲"],
-      ["agent:hermes-zzh", "于途", "working", "工作中"],
-      ["agent:hermes-nsy", "乔晶晶", "problem", "有问题"]
+      ["agent:hermes-jarvis", "家庭管家", "idle", "空闲"],
+      ["agent:hermes-zzh", "助理甲", "working", "工作中"],
+      ["agent:hermes-nsy", "助理乙", "problem", "有问题"]
     ].map(([agentRef, displayName, status, statusLabel]) => ({
       agentRef,
       displayName,
@@ -195,7 +195,7 @@ describe("Admin Web API client", () => {
       publicProblem: status === "problem" ? "Agent 当前无法连接。" : null,
       providerProfileRef: "provider-profile:private",
       home: "/srv/private/runtime",
-      profile: "nsy",
+      profile: "profile_b",
       serviceToken: "secret"
     }));
     const api = createAdminApi({
@@ -203,14 +203,27 @@ describe("Admin Web API client", () => {
       fetchImpl: async () => Response.json({ protocolVersion: 1, agents: approved })
     });
 
-    expect(await api.agents()).toEqual({
+    expect(await api.agents()).toMatchObject({
       protocolVersion: 1,
       agents: [
-        { agentRef: "agent:hermes-jarvis", displayName: "朱宁", system: true, runtime: "available", runtimeLabel: "可用" },
-        { agentRef: "agent:hermes-zzh", displayName: "于途", system: false, runtime: "available", runtimeLabel: "可用" },
-        { agentRef: "agent:hermes-nsy", displayName: "乔晶晶", system: false, runtime: "unavailable", runtimeLabel: "不可用" }
+        { agentRef: "agent:hermes-jarvis", displayName: "家庭管家", system: true, runtime: "available", runtimeLabel: "可用" },
+        { agentRef: "agent:hermes-zzh", displayName: "助理甲", system: false, runtime: "available", runtimeLabel: "可用" },
+        { agentRef: "agent:hermes-nsy", displayName: "助理乙", system: false, runtime: "unavailable", runtimeLabel: "不可用" }
       ]
     });
+    const catalog = await api.agents();
+    expect(catalog.agents[0]).toMatchObject({ status: "idle", availabilityLabel: "在线空闲", lastCheckedAt: "2026-08-28T12:00:00.000Z", publicProblem: null });
+    expect(catalog.agents[1]).toMatchObject({ status: "working", availabilityLabel: "处理中" });
+    expect(catalog.agents[2]).toMatchObject({ status: "problem", availabilityLabel: "连接异常", publicProblem: "Agent 当前无法连接。" });
+    for (const [problem, label, runtime] of [
+      ["Agent 尚未配置。", "尚未接入", "unavailable"],
+      ["Agent 当前无法连接。", "连接异常", "unavailable"],
+      ["Agent 任务执行超时。", "任务超时", "available"],
+      ["Agent 最近一次调用失败。", "最近任务失败", "available"]
+    ]) {
+      const classified = createAdminApi({ credential: { kind: "entry", entrySessionRef: "entry-session:preview-admin", token }, fetchImpl: async () => Response.json({ protocolVersion: 1, agents: approved.map(agent => ({ ...agent, status: "problem", statusLabel: "有问题", publicProblem: problem })) }) });
+      expect((await classified.agents()).agents[1]).toMatchObject({ availabilityLabel: label, runtime, publicProblem: problem });
+    }
     expect(JSON.stringify(await api.agents())).not.toMatch(
       /providerProfileRef|home|profile|serviceToken|private/u
     );
@@ -497,7 +510,7 @@ describe("Admin Web API client", () => {
           qr: {
             payload: {
               version: 1,
-              gateway: "https://192.168.110.84:9443",
+              gateway: "https://10.80.110.84:9443",
               pairingRef: "pairing:preview",
               code: "ABCD-EFGH",
               expiresAt: "2030-01-01T00:05:00.000Z"
@@ -598,13 +611,13 @@ describe("Admin Web pairing presentation", () => {
       code: "ABCD-EFGH",
       expiresAt: "2030-01-01T00:05:00.000Z"
     };
-    const url = memberHandoffUrl("https://192.168.110.84:9443", pairing);
+    const url = memberHandoffUrl("https://10.80.110.84:9443", pairing);
 
     expect(url).toBe(
-      "https://192.168.110.84:9443/member/#pairingRef=pairing%3Apreview&code=ABCD-EFGH"
+      "https://10.80.110.84:9443/member/#pairingRef=pairing%3Apreview&code=ABCD-EFGH"
     );
     expect(new URL(url).search).toBe("");
-    expect(() => memberHandoffUrl("http://192.168.110.84:9443", pairing))
+    expect(() => memberHandoffUrl("http://10.80.110.84:9443", pairing))
       .toThrow("ADMIN_PAIRING_ORIGIN_INVALID");
     expect(() => memberHandoffUrl("https://example.com", pairing))
       .toThrow("ADMIN_PAIRING_ORIGIN_INVALID");
@@ -645,22 +658,47 @@ describe("Admin Web pairing presentation", () => {
     };
 
     expect(memberHandoffUrl(
-      "https://admin-yr.tailf7be7d.ts.net:8793",
+      "https://gateway-host.tail000000.ts.net:8793",
       pairing
     )).toBe(
-      "https://admin-yr.tailf7be7d.ts.net:8793/member/#pairingRef=pairing%3Apreview&code=ABCD-EFGH"
+      "https://gateway-host.tail000000.ts.net:8793/member/#pairingRef=pairing%3Apreview&code=ABCD-EFGH"
     );
     expect(() => memberHandoffUrl(
-      "http://admin-yr.tailf7be7d.ts.net:8793",
+      "http://gateway-host.tail000000.ts.net:8793",
       pairing
     )).toThrow("ADMIN_PAIRING_ORIGIN_INVALID");
     expect(() => memberHandoffUrl(
-      "https://admin-yr.tailf7be7d.ts.net.evil.example:8793",
+      "https://gateway-host.tail000000.ts.net.evil.example:8793",
       pairing
     )).toThrow("ADMIN_PAIRING_ORIGIN_INVALID");
     expect(() => memberHandoffUrl(
-      "https://admin-yr.tailf7be7d.ts.net:9443",
+      "https://gateway-host.tail000000.ts.net:9443",
       pairing
     )).toThrow("ADMIN_PAIRING_ORIGIN_INVALID");
   });
+});
+
+ describe("private administrator pairing entry", () => {
+  it("maps only the approved private entry to the approved public member root", async () => {
+    const { memberHandoffUrl } = await pairingModule();
+    const pairing = { pairingRef: "pairing:preview", code: "ABCD-EFGH", expiresAt: "2030-01-01T00:05:00.000Z" };
+    expect(memberHandoffUrl("https://10.80.1.3:18444", pairing)).toBe("https://yr-ai.iepose.cn/#pairingRef=pairing%3Apreview&code=ABCD-EFGH");
+    expect(memberHandoffUrl("https://10.80.110.84:18444", pairing)).toBe("https://10.80.110.84:18444/#pairingRef=pairing%3Apreview&code=ABCD-EFGH");
+    for (const origin of ["http://10.80.1.3:18444", "https://10.80.1.4:18444", "https://10.80.1.3:9443", "https://yr-ai.iepose.cn", "https://user@10.80.1.3:18444", "https://10.80.1.3:18444/admin", "https://10.80.1.3:18444/?x=1", "https://10.80.1.3:18444/#x"]) {
+      expect(() => memberHandoffUrl(origin, pairing)).toThrow("ADMIN_PAIRING_ORIGIN_INVALID");
+    }
+  });
+});
+
+it("projects only validated current health and safe history into the folded Agent view", async () => {
+  const {createAdminApi} = await apiModule();
+  const refs = ["agent:hermes-jarvis","agent:hermes-zzh","agent:hermes-nsy"];
+  const names = ["家庭管家","助理甲","助理乙"];
+  const recent = {status:"failed",completedAt:"2026-10-10T05:00:00.000Z",errorCode:"PROVIDER_TIMEOUT",publicError:"调用超时。",source:"gateway_invocation_history"};
+  const agents = refs.map((agentRef,i)=>({agentRef,displayName:names[i],status:"idle",statusLabel:"空闲",activeTurnCount:0,lastCheckedAt:"2026-10-12T05:00:00.000Z",publicProblem:null,healthStatus:"online",healthCheckedAt:"2026-10-12T05:00:00.000Z",recentInvocation:recent}));
+  const apiFor = list => createAdminApi({credential:{kind:"entry",entrySessionRef:"entry-session:synthetic",token},fetchImpl:async()=>Response.json({protocolVersion:1,agents:list})});
+  expect((await apiFor(agents).agents()).agents[1]).toMatchObject({status:"idle",healthStatus:"online",recentInvocation:recent});
+  for (const bad of [{...recent,publicError:"SENTINEL_PRIVATE"},{...recent,source:"provider-profile:private"},{...recent,token:"PRIVATE"}]) {
+    await expect(apiFor(agents.map(a=>({...a,recentInvocation:bad}))).agents()).rejects.toMatchObject({code:"ADMIN_AGENTS_INVALID"});
+  }
 });

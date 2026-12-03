@@ -26,8 +26,8 @@ import Database from "better-sqlite3";
 import { openGatewayDatabase } from "../src/database.js";
 import { issueGatewayDatabaseLockLeaseForTest } from "../src/databaseLock.js";
 import {
-  validateImmutableGatewayV15Database,
-  validateImmutableGatewayV15DatabaseForTest
+  validateImmutableGatewayV23Database,
+  validateImmutableGatewayV23DatabaseForTest
 } from "../src/databaseSecurity.js";
 import {
   RECOVERY_ACTION_DESCRIPTORS,
@@ -152,7 +152,7 @@ describe("offline Gateway database recovery engine", () => {
       expect(statSync(destinationPath, { throwIfNoEntry: false })).toBeUndefined();
       renameSync(sourcePath, destinationPath);
     },
-    validateImmutableV15: validateImmutableGatewayV15Database,
+    validateImmutableV21: validateImmutableGatewayV23Database,
     fault: null
   };
 
@@ -401,7 +401,7 @@ describe("offline Gateway database recovery engine", () => {
     const input = proof(prepareV15());
     let connectionDescriptor = -1;
 
-    validateImmutableGatewayV15DatabaseForTest(input, {
+    validateImmutableGatewayV23DatabaseForTest(input, {
       connectionDescriptor: (descriptor) => {
         connectionDescriptor = descriptor;
       }
@@ -1815,9 +1815,9 @@ describe("offline Gateway database recovery engine", () => {
       const faulting: GatewayRecoveryDependencies = kind === "candidate-validation"
         ? {
             ...dependencies,
-            validateImmutableV15: (input) => {
+            validateImmutableV21: (input) => {
               if (input.databasePath.includes("/candidate/")) throw new Error("CANDIDATE_INVALID");
-              validateImmutableGatewayV15Database(input);
+              validateImmutableGatewayV23Database(input);
             }
           }
         : {
@@ -2297,11 +2297,11 @@ describe("offline Gateway database recovery engine", () => {
       .map((path) => readFileSync(path));
     const candidateFailure: GatewayRecoveryDependencies = {
       ...dependencies,
-      validateImmutableV15: (input) => {
+      validateImmutableV21: (input) => {
         if (input.databasePath.includes("/.gateway.sqlite.wal-recovery/work/candidate/")) {
           throw new Error("CANDIDATE_INVALID");
         }
-        validateImmutableGatewayV15Database(input);
+        validateImmutableGatewayV23Database(input);
       }
     };
 
@@ -2346,11 +2346,11 @@ describe("offline Gateway database recovery engine", () => {
     const operationId = "000102030405060708090a0b0c0d0e0f";
     const candidateFailure: GatewayRecoveryDependencies = {
       ...dependencies,
-      validateImmutableV15: (input) => {
+      validateImmutableV21: (input) => {
         if (input.databasePath.includes("/.gateway.sqlite.wal-recovery/work/candidate/")) {
           throw new Error("CANDIDATE_INVALID");
         }
-        validateImmutableGatewayV15Database(input);
+        validateImmutableGatewayV23Database(input);
       }
     };
     expect(runGatewayRecoveryWithLease(
@@ -2383,11 +2383,11 @@ describe("offline Gateway database recovery engine", () => {
     const operationId = "000102030405060708090a0b0c0d0e0f";
     const invalidCandidate: GatewayRecoveryDependencies = {
       ...dependencies,
-      validateImmutableV15: (input) => {
+      validateImmutableV21: (input) => {
         if (input.databasePath.includes("/.gateway.sqlite.wal-recovery/work/candidate/")) {
           throw new Error("CANDIDATE_INVALID");
         }
-        validateImmutableGatewayV15Database(input);
+        validateImmutableGatewayV23Database(input);
       }
     };
     expect(runGatewayRecoveryWithLease(
@@ -2530,11 +2530,11 @@ describe("offline Gateway database recovery engine", () => {
     const operationId = "000102030405060708090a0b0c0d0e0f";
     const rollbackCrash: GatewayRecoveryDependencies = {
       ...dependencies,
-      validateImmutableV15: (input) => {
+      validateImmutableV21: (input) => {
         if (input.databasePath.includes("/.gateway.sqlite.wal-recovery/work/candidate/")) {
           throw new Error("CANDIDATE_INVALID");
         }
-        validateImmutableGatewayV15Database(input);
+        validateImmutableGatewayV23Database(input);
       },
       fault: (boundary) => {
         if (boundary === "receipt:restore-shm-intent") throw new Error("SIMULATED_SIGKILL");
@@ -2592,12 +2592,12 @@ describe("offline Gateway database recovery engine", () => {
         if (boundary === receiptBoundary) throw new Error("SIMULATED_SIGKILL");
       };
       const invalidCandidate = (input: Parameters<
-        typeof validateImmutableGatewayV15Database
+        typeof validateImmutableGatewayV23Database
       >[0]) => {
         if (input.databasePath.includes("/.gateway.sqlite.wal-recovery/work/candidate/")) {
           throw new Error("CANDIDATE_INVALID");
         }
-        validateImmutableGatewayV15Database(input);
+        validateImmutableGatewayV23Database(input);
       };
 
       if (definition.phase === "rollback-precut") {
@@ -2606,7 +2606,7 @@ describe("offline Gateway database recovery engine", () => {
           { action: "recover", databasePath },
           {
             ...dependencies,
-            validateImmutableV15: invalidCandidate,
+            validateImmutableV21: invalidCandidate,
             fault: killAtDefinition
           }
         )).toThrow("SIMULATED_SIGKILL");
@@ -2614,7 +2614,7 @@ describe("offline Gateway database recovery engine", () => {
         expect(runGatewayRecoveryWithLease(
           lease,
           { action: "recover", databasePath },
-          { ...dependencies, validateImmutableV15: invalidCandidate }
+          { ...dependencies, validateImmutableV21: invalidCandidate }
         )).toEqual({ kind: "execution", status: "restored", operationId });
         expect(() => runGatewayRecoveryWithLease(
           lease,

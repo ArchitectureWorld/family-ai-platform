@@ -151,21 +151,21 @@ const catalog = {
   agents: [
     {
       agentRef: "agent:hermes-jarvis",
-      displayName: "朱宁",
+      displayName: "家庭管家",
       system: true,
       runtime: "available",
       runtimeLabel: "可用"
     },
     {
       agentRef: "agent:hermes-zzh",
-      displayName: "于途",
+      displayName: "助理甲",
       system: false,
       runtime: "available",
       runtimeLabel: "可用"
     },
     {
       agentRef: "agent:hermes-nsy",
-      displayName: "乔晶晶",
+      displayName: "助理乙",
       system: false,
       runtime: "unavailable",
       runtimeLabel: "不可用"
@@ -195,7 +195,7 @@ const mounted = {
   mountedAgents: [{
     assignmentRef: "assignment:alice-zzh",
     agentRef: "agent:hermes-zzh",
-    displayName: "于途",
+    displayName: "助理甲",
     providerProfileRef: "provider-profile:private",
     isDefault: false,
     status: "working",
@@ -208,7 +208,7 @@ async function flush() {
 }
 
 describe("Admin member Agent controls", () => {
-  it("renders exactly the approved three cards with textual runtime and allocation states", async () => {
+  it("renders only assigned personal assistant cards and puts unassigned choices in the add dialog", async () => {
     const { renderMemberAgentControls } = await agentsModule();
     const documentRef = new TestDocument();
     const card = documentRef.createElement("article");
@@ -233,7 +233,7 @@ describe("Admin member Agent controls", () => {
           ...agent,
           providerProfileRef: "provider-profile:private",
           home: "/srv/private/runtime",
-          profile: "nsy",
+          profile: "profile_b",
           serviceToken: "secret"
         }))
       })),
@@ -251,28 +251,17 @@ describe("Admin member Agent controls", () => {
     });
     await controller.ready;
 
-    const cards = card.querySelectorAll("[data-agent-card]");
-    expect(cards.map((node) => node.getAttribute("data-agent-card"))).toEqual([
-      "agent:hermes-jarvis",
-      "agent:hermes-zzh",
-      "agent:hermes-nsy"
-    ]);
-    expect(cards[0]?.textContent).toContain("朱宁");
-    expect(cards[0]?.textContent).toContain("系统 Agent");
-    expect(cards[0]?.textContent).toContain("可用");
-    expect(cards[0]?.textContent).toContain("由家庭管理系统统一提供");
-    expect(cards[0]?.querySelector("[data-mount-agent]")).toBeNull();
-    expect(cards[0]?.querySelector("[data-remove-agent]")).toBeNull();
-    expect(cards[1]?.textContent).toContain("于途");
-    expect(cards[1]?.textContent).toContain("可分配");
-    expect(cards[1]?.textContent).toContain("已分配");
-    expect(cards[2]?.textContent).toContain("乔晶晶");
-    expect(cards[2]?.textContent).toContain("不可用");
-    expect(cards[2]?.textContent).toContain("未分配");
-    expect(card.querySelector('[data-mount-agent="agent:hermes-nsy"]')?.disabled)
-      .toBe(true);
-    expect(card.querySelector("[data-default-agent]")?.options.map((option) => option.value))
-      .toEqual(["", "agent:hermes-zzh"]);
+    expect(card.querySelectorAll("[data-agent-card]").map(node => node.getAttribute("data-agent-card"))).toEqual(["agent:hermes-zzh"]);
+    expect(card.querySelector('[data-agent-group="system"]')).toBeNull();
+    expect(card.querySelector('[data-agent-group="unassigned"]')).toBeNull();
+    expect(card.textContent).not.toContain("Hermes Profile");
+    card.querySelector("[data-add-agent-trigger]")?.click();
+    expect(card.querySelector('[data-add-agent-menu]')?.getAttribute('aria-modal')).toBe('true');
+    expect(card.querySelector('[data-add-agent-menu]')?.textContent).toContain("不会创建独立的 Hermes Profile");
+    expect(card.querySelector('[data-mount-agent="agent:hermes-nsy"]')?.disabled).toBe(true);
+    expect(card.querySelector('[data-set-default-agent="agent:hermes-zzh"]')).not.toBeNull();
+    expect(card.querySelector("[data-default-agent]")).toBeNull();
+    expect(card.querySelector("[data-save-default-agent]")).toBeNull();
     expect(card.textContent).not.toContain("provider-profile:private");
     expect(card.textContent).not.toContain("/srv/private");
     expect(card.textContent).not.toContain("serviceToken");
@@ -288,7 +277,7 @@ describe("Admin member Agent controls", () => {
         ...mounted.mountedAgents[0],
         assignmentRef: "assignment:alice-nsy",
         agentRef: "agent:hermes-nsy",
-        displayName: "hostile raw profile nsy",
+        displayName: "hostile raw profile profile_b",
         status: "problem",
         statusLabel: "有问题"
       }]
@@ -314,7 +303,7 @@ describe("Admin member Agent controls", () => {
 
     const remove = card.querySelector('[data-remove-agent="agent:hermes-nsy"]');
     expect(remove?.disabled).toBe(false);
-    expect(card.textContent).not.toContain("hostile raw profile nsy");
+    expect(card.textContent).not.toContain("hostile raw profile profile_b");
     remove?.click();
     await flush();
     await flush();
@@ -385,20 +374,20 @@ describe("Admin member Agent controls", () => {
     });
     await controller.ready;
 
-    expect(card.querySelector("[data-remove-agent]")?.textContent).toBe("移除");
+    expect(card.querySelector("[data-remove-agent]")?.querySelector("svg")).not.toBeNull();
     expect(card.querySelector("[data-remove-agent]")?.tagName).toBe("button");
     expect(card.querySelector("[data-remove-agent]")?.getAttribute("aria-label"))
-      .toBe("从成员移除 于途");
-    expect(card.textContent).toContain("可用");
+      .toBe("取消该成员对 助理甲 的授权");
+    expect(card.querySelector("[data-status-dot]")?.getAttribute("aria-label")).toBe("状态未知或已过期");
     expect(card.textContent).toContain("不可用");
     expect(card.textContent).not.toContain("provider-profile:private");
     expect(card.textContent).not.toContain("Session");
     const addTrigger = card.querySelector("[data-add-agent-trigger]");
     const addMenu = card.querySelector("[data-add-agent-menu]");
-    expect(addTrigger?.textContent).toBe("+");
-    expect(addTrigger?.getAttribute("aria-haspopup")).toBeNull();
+    expect(addTrigger?.textContent).toBe("添加助理");
+    expect(addTrigger?.getAttribute("aria-haspopup")).toBe("dialog");
     expect(addTrigger?.getAttribute("aria-expanded")).toBe("false");
-    expect(addMenu?.getAttribute("role")).toBeNull();
+    expect(addMenu?.getAttribute("role")).toBe("dialog");
     expect(addMenu?.hidden).toBe(true);
     addTrigger?.click();
     expect(card.querySelector("[data-add-agent-menu]")?.hidden).toBe(false);
@@ -410,12 +399,12 @@ describe("Admin member Agent controls", () => {
     ).toEqual(["agent:hermes-nsy"]);
     expect(documentRef.activeElement?.getAttribute("data-mount-agent"))
       .toBeNull();
-    expect(documentRef.activeElement?.getAttribute("data-add-agent-trigger"))
+    expect(documentRef.activeElement?.getAttribute("data-agent-dialog-close"))
       .toBe("");
-    expect(card.querySelector("[data-default-agent]")?.value).toBe("");
+    expect(card.querySelector("[data-default-agent-badge]")).toBeNull();
   });
 
-  it("uses a button popover and returns Escape focus to its trigger", async () => {
+  it("uses an accessible add dialog and returns Escape focus to its trigger", async () => {
     const { renderMemberAgentControls } = await agentsModule();
     const documentRef = new TestDocument();
     const card = documentRef.createElement("article");
@@ -435,17 +424,17 @@ describe("Admin member Agent controls", () => {
     await controller.ready;
 
     const trigger = card.querySelector("[data-add-agent-trigger]");
-    expect(trigger?.getAttribute("aria-haspopup")).toBeNull();
+    expect(trigger?.getAttribute("aria-haspopup")).toBe("dialog");
     trigger?.click();
 
     const menu = card.querySelector("[data-add-agent-menu]");
     const option = card.querySelector("[data-mount-agent]");
-    expect(menu?.getAttribute("role")).toBeNull();
+    expect(menu?.getAttribute("role")).toBe("dialog");
     expect(option?.getAttribute("role")).toBeNull();
     expect(option?.tagName).toBe("button");
     expect(option?.disabled).toBe(true);
     expect(documentRef.activeElement)
-      .toBe(card.querySelector("[data-add-agent-trigger]"));
+      .toBe(card.querySelector("[data-agent-dialog-close]"));
 
     const escape = option?.keydown("Escape");
     expect(escape?.defaultPrevented).toBe(true);
@@ -453,6 +442,90 @@ describe("Admin member Agent controls", () => {
     expect(card.querySelector("[data-add-agent-trigger]")?.getAttribute("aria-expanded"))
       .toBe("false");
     expect(documentRef.activeElement?.getAttribute("data-add-agent-trigger")).toBe("");
+  });
+
+  it("names the member and assistant on the icon authorization control", async () => {
+    const { renderMemberAgentControls } = await agentsModule();
+    const documentRef = new TestDocument();
+    const card = documentRef.createElement("article");
+    const controller = renderMemberAgentControls({ documentRef, root: card, personRef: "person:alice", personDisplayName: "Alice", api: {
+      agents: async () => catalog, memberAgentMounts: async () => mounted,
+      mountAgent: vi.fn(), unmountAgent: vi.fn(), setDefaultAgent: vi.fn()
+    } });
+    await controller.ready;
+    const remove = card.querySelector("[data-remove-agent]");
+    expect(remove?.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(remove?.getAttribute("aria-label")).toBe("取消Alice对 助理甲 的授权");
+    expect(remove?.getAttribute("title")).toBe(remove?.getAttribute("aria-label"));
+  });
+
+  it("preserves member card disclosure on refresh and leaves cancelled nested actions independent", async () => {
+    const { renderMemberAgentControls } = await agentsModule();
+    const documentRef = new TestDocument();
+    const cardRoot = documentRef.createElement("article");
+    const api = { agents: async () => catalog, memberAgentMounts: async () => mounted, mountAgent: vi.fn(), unmountAgent: vi.fn(), setDefaultAgent: vi.fn() };
+    const confirmImpl = vi.fn(() => false);
+    const controller = renderMemberAgentControls({ documentRef, root: cardRoot, personRef: "person:alice", api, confirmImpl });
+    await controller.ready;
+    const card = cardRoot.querySelector("[data-agent-card]");
+    expect(card?.getAttribute("aria-expanded")).toBe("false");
+    card?.click();
+    expect(card?.getAttribute("aria-expanded")).toBe("true");
+    await controller.refresh();
+    expect(cardRoot.querySelector("[data-agent-card]")?.getAttribute("aria-expanded")).toBe("true");
+    cardRoot.querySelector("[data-agent-card]")?.click();
+    cardRoot.querySelector("[data-set-default-agent]")?.click();
+    cardRoot.querySelector("[data-remove-agent]")?.click();
+    expect(confirmImpl).toHaveBeenCalledTimes(2);
+    expect(api.setDefaultAgent).not.toHaveBeenCalled();
+    expect(api.unmountAgent).not.toHaveBeenCalled();
+    expect(cardRoot.querySelector("[data-agent-card]")?.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("shows precise availability and refreshes read-only without disrupting an open dialog", async () => {
+    const fixedNow = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-10T10:00:00.000Z"));
+    const { renderMemberAgentControls } = await agentsModule();
+    const documentRef = new TestDocument();
+    const card = documentRef.createElement("article");
+    const api = {
+      agents: vi.fn(async () => ({ ...catalog, agents: catalog.agents.map(agent => ({ ...agent, status: "working", statusLabel: "工作中", availabilityLabel: "处理中", lastCheckedAt: "2026-10-10T10:00:00.000Z" })) })),
+      memberAgentMounts: vi.fn(async () => mounted), mountAgent: vi.fn(), unmountAgent: vi.fn(), setDefaultAgent: vi.fn()
+    };
+    const controller = renderMemberAgentControls({ documentRef, root: card, personRef: "person:alice", api });
+    await controller.ready;
+    expect(card.querySelector("[data-status-dot]")?.getAttribute("data-status-dot")).toBe("working");
+    expect(card.querySelector("[data-member-agent-diagnostic]")?.getAttribute("open")).toBeNull();
+    expect(card.querySelector("[data-agent-card]")?.textContent).toContain("最近检查：");
+    card.querySelector("[data-agent-status-refresh]")?.click();
+    await flush(); await flush();
+    expect(api.agents).toHaveBeenCalledTimes(2);
+    card.querySelector("[data-add-agent-trigger]")?.click();
+    expect(card.querySelector("[data-agent-status-refresh]")?.disabled).toBe(true);
+    card.querySelector("[data-agent-status-refresh]")?.click();
+    expect(api.agents).toHaveBeenCalledTimes(2);
+    expect(api.mountAgent).not.toHaveBeenCalled();
+    fixedNow.mockRestore();
+  });
+
+  it.each(["close", "cancel", "escape"])("dismisses the add dialog via %s without writes and restores focus", async (method) => {
+    const { renderMemberAgentControls } = await agentsModule();
+    const documentRef = new TestDocument();
+    const card = documentRef.createElement("article");
+    const api = {
+      agents: vi.fn(async () => catalog), memberAgentMounts: vi.fn(async () => mounted),
+      mountAgent: vi.fn(), unmountAgent: vi.fn(), setDefaultAgent: vi.fn()
+    };
+    const controller = renderMemberAgentControls({ documentRef, root: card, personRef: "person:alice", api });
+    await controller.ready;
+    card.querySelector("[data-add-agent-trigger]")?.click();
+    if (method === "escape") card.querySelector("[data-add-agent-menu]")?.keydown("Escape");
+    else card.querySelector(`[data-agent-dialog-${method}]`)?.click();
+    expect(card.querySelector("[data-add-agent-menu]")?.hidden).toBe(true);
+    expect(documentRef.activeElement).toBe(card.querySelector("[data-add-agent-trigger]"));
+    expect(api.mountAgent).not.toHaveBeenCalled();
+    expect(api.unmountAgent).not.toHaveBeenCalled();
+    expect(api.setDefaultAgent).not.toHaveBeenCalled();
+    expect(card.textContent).not.toContain("Hermes Profile");
   });
 
   it("keeps unknown initial state unavailable and mutation-free until reload succeeds", async () => {
@@ -492,7 +565,7 @@ describe("Admin member Agent controls", () => {
     card.querySelector("[data-agent-refresh-retry]")?.click();
     await flush();
     await flush();
-    expect(card.textContent).toContain("于途");
+    expect(card.textContent).toContain("助理甲");
     expect(card.querySelector("[data-add-agent-trigger]")).not.toBeNull();
     expect(api.mountAgent).not.toHaveBeenCalled();
     expect(api.unmountAgent).not.toHaveBeenCalled();
@@ -536,18 +609,18 @@ describe("Admin member Agent controls", () => {
     await flush();
     expect(api.unmountAgent).toHaveBeenCalledTimes(1);
     expect(card.querySelector("[data-remove-agent]")).not.toBeNull();
-    expect(card.textContent).toContain("正在移除");
+    expect(card.textContent).toContain("正在取消该成员授权");
 
     resolveUnmount();
     await flush();
     await flush();
     expect(api.memberAgentMounts).toHaveBeenCalledTimes(2);
     expect(card.querySelector("[data-remove-agent]")).toBeNull();
-    expect(card.textContent).toContain("未分配");
+    expect(card.textContent).toContain("尚未分配个人助理");
     expect(card.textContent).toContain("Agent 配置已更新");
     expect(card.querySelector('[role="status"]')?.getAttribute("aria-live"))
       .toBe("polite");
-    expect(card.querySelector("[data-default-agent]")?.value).toBe("");
+    expect(card.querySelector("[data-default-agent-badge]")).toBeNull();
   });
 
   it("retries only refresh after a successful mutation and restores focus", async () => {
@@ -595,65 +668,72 @@ describe("Admin member Agent controls", () => {
     await flush();
     expect(api.unmountAgent).toHaveBeenCalledTimes(1);
     expect(api.memberAgentMounts).toHaveBeenCalledTimes(3);
-    expect(card.textContent).toContain("未分配");
+    expect(card.textContent).toContain("尚未分配个人助理");
     expect(documentRef.activeElement?.getAttribute("data-focus-key"))
       .toBe("add-menu");
   });
 
-  it("sets and clears a nullable default from refreshed server state", async () => {
+  it("sets a card default only after confirmation and keeps it stable on refresh", async () => {
     const { renderMemberAgentControls } = await agentsModule();
     const documentRef = new TestDocument();
     const card = documentRef.createElement("article");
-    let serverMounts = mounted;
+    let serverMounts = {
+      ...mounted, defaultAgentRef: "agent:hermes-zzh",
+      mountedAgents: [
+        { ...mounted.mountedAgents[0], isDefault: true },
+        { ...mounted.mountedAgents[0], agentRef: "agent:hermes-nsy", displayName: "助理乙", isDefault: false }
+      ]
+    };
+    const confirmImpl = vi.fn(() => true);
     const api = {
-      agents: vi.fn(async () => catalog),
-      memberAgentMounts: vi.fn(async () => serverMounts),
-      mountAgent: vi.fn(),
-      unmountAgent: vi.fn(),
-      setDefaultAgent: vi.fn(async (_personRef: string, agentRef: string | null) => {
-        serverMounts = {
-          ...mounted,
-          defaultAgentRef: agentRef,
-          mountedAgents: mounted.mountedAgents.map((agent) => ({
-            ...agent,
-            isDefault: agent.agentRef === agentRef
-          }))
-        };
+      agents: vi.fn(async () => ({ ...catalog, agents: catalog.agents.map(agent => ({ ...agent, runtime: "available", runtimeLabel: "可用" })) })), memberAgentMounts: vi.fn(async () => serverMounts),
+      mountAgent: vi.fn(), unmountAgent: vi.fn(),
+      setDefaultAgent: vi.fn(async (_personRef: string, agentRef: string) => {
+        serverMounts = { ...serverMounts, defaultAgentRef: agentRef, mountedAgents: serverMounts.mountedAgents.map(agent => ({ ...agent, isDefault: agent.agentRef === agentRef })) };
       })
     };
-    const controller = renderMemberAgentControls({
-      documentRef,
-      root: card,
-      personRef: "person:alice",
-      api,
-      confirmImpl: () => true
-    });
+    const controller = renderMemberAgentControls({ documentRef, root: card, personRef: "person:alice", api, confirmImpl });
     await controller.ready;
+    expect(card.querySelector('[data-default-agent-badge="agent:hermes-zzh"]')).not.toBeNull();
+    expect(card.querySelector('[data-set-default-agent="agent:hermes-zzh"]')).toBeNull();
+    card.querySelector('[data-set-default-agent="agent:hermes-nsy"]')?.click();
+    await flush(); await flush();
+    expect(confirmImpl).toHaveBeenCalledTimes(1);
+    expect(api.setDefaultAgent).toHaveBeenCalledWith("person:alice", "agent:hermes-nsy");
+    expect(card.querySelectorAll("[data-default-agent-badge]").map(node => node.getAttribute("data-default-agent-badge"))).toEqual(["agent:hermes-nsy"]);
+    expect(card.querySelector('[data-set-default-agent="agent:hermes-zzh"]')).not.toBeNull();
+    expect(card.querySelector("[data-default-agent]")).toBeNull();
+    expect(card.querySelector("[data-save-default-agent]")).toBeNull();
+    await controller.refresh();
+    expect(card.querySelector('[data-default-agent-badge="agent:hermes-nsy"]')).not.toBeNull();
+    expect(api.setDefaultAgent).toHaveBeenCalledTimes(1);
+  });
 
-    const selectDefault = card.querySelector("[data-default-agent]");
-    if (selectDefault) selectDefault.value = "agent:hermes-zzh";
-    card.querySelector("[data-save-default-agent]")?.click();
-    await flush();
-    await flush();
-    expect(api.setDefaultAgent).toHaveBeenLastCalledWith(
-      "person:alice",
-      "agent:hermes-zzh"
-    );
-    expect(card.querySelector("[data-default-agent]")?.value)
-      .toBe("agent:hermes-zzh");
-    expect(card.textContent).toContain("默认");
-
-    const clearDefault = card.querySelector("[data-default-agent]");
-    if (clearDefault) clearDefault.value = "";
-    card.querySelector("[data-save-default-agent]")?.click();
-    await flush();
-    await flush();
-    expect(api.setDefaultAgent).toHaveBeenLastCalledWith(
-      "person:alice",
-      null
-    );
-    expect(card.querySelector("[data-default-agent]")?.value).toBe("");
-    expect(api.memberAgentMounts).toHaveBeenCalledTimes(3);
+  it.each(["cancelled", "failed"])("retains the server default when setting another card is %s", async (outcome) => {
+    const { renderMemberAgentControls } = await agentsModule();
+    const documentRef = new TestDocument();
+    const card = documentRef.createElement("article");
+    const serverMounts = {
+      ...mounted, defaultAgentRef: "agent:hermes-zzh",
+      mountedAgents: [
+        { ...mounted.mountedAgents[0], isDefault: true },
+        { ...mounted.mountedAgents[0], agentRef: "agent:hermes-nsy", displayName: "助理乙", isDefault: false }
+      ]
+    };
+    const api = {
+      agents: vi.fn(async () => ({ ...catalog, agents: catalog.agents.map(agent => ({ ...agent, runtime: "available", runtimeLabel: "可用" })) })), memberAgentMounts: vi.fn(async () => serverMounts),
+      mountAgent: vi.fn(), unmountAgent: vi.fn(), setDefaultAgent: vi.fn(async () => { throw new Error("private provider /srv/path"); })
+    };
+    const controller = renderMemberAgentControls({ documentRef, root: card, personRef: "person:alice", api, confirmImpl: () => outcome !== "cancelled" });
+    await controller.ready;
+    card.querySelector('[data-set-default-agent="agent:hermes-nsy"]')?.click();
+    await flush(); await flush();
+    expect(api.setDefaultAgent).toHaveBeenCalledTimes(outcome === "cancelled" ? 0 : 1);
+    expect(card.querySelector('[data-default-agent-badge="agent:hermes-zzh"]')).not.toBeNull();
+    expect(card.querySelector('[data-default-agent-badge="agent:hermes-nsy"]')).toBeNull();
+    expect(card.textContent).not.toContain("配置已更新");
+    expect(card.textContent).not.toContain("private provider");
+    if (outcome === "failed") expect(card.querySelector("[data-agent-retry]")).not.toBeNull();
   });
 
   it("shows a bounded error and retries the failed mutation", async () => {
@@ -681,6 +761,8 @@ describe("Admin member Agent controls", () => {
       confirmImpl: () => true
     });
     await controller.ready;
+    expect(card.querySelector('[data-agent-group="assigned"]')?.textContent).toContain("尚未分配个人助理。");
+    expect(card.querySelector('[data-agent-group="assigned"]')?.querySelector('[data-agent-card]')).toBeNull();
     card.querySelector("[data-add-agent-trigger]")?.click();
     card.querySelector('[data-mount-agent="agent:hermes-zzh"]')?.click();
     await flush();
@@ -715,7 +797,7 @@ describe("Admin Agent API client", () => {
         defaultAgentRef: null,
         mountedAgents: [{
           agentRef: "agent:hermes-zzh",
-          displayName: "于途",
+          displayName: "助理甲",
           isDefault: false,
           status: "unknown"
         }]
@@ -844,4 +926,83 @@ describe("Admin Agent API client", () => {
       status: 502
     });
   });
+});
+
+
+describe("assistant status dots", () => {
+  const checked = "2026-10-10T10:00:00.000Z";
+  it.each([
+    ["idle", "可响应", 0, "idle", "在线空闲"],
+    ["working", "处理中", 0, "working", "正在工作中"],
+    ["problem", "连接异常", 0, "error", "连接异常"],
+    ["problem", "任务超时", 0, "error", "任务超时"],
+    ["problem", "最近任务失败", 0, "error", "最近任务失败"],
+    ["problem", "尚未接入", 0, "offline", "离线（尚未接入）"],
+    ["unknown", "状态待确认", 0, "offline", "状态待确认"],
+    ["idle", "可响应", 30001, "offline", "状态未知或已过期"]
+  ])("maps %s/%s at age %i to an accessible %s dot", async (status, availabilityLabel, age, state, label) => {
+    const { agentDotState, statusDot } = await agentsModule();
+    const projected = agentDotState({ status, availabilityLabel, lastCheckedAt: checked }, Date.parse(checked) + Number(age));
+    expect(projected).toEqual({ state, label });
+    const dot = statusDot(new TestDocument(), projected.state, projected.label);
+    expect(dot.getAttribute("data-status-dot")).toBe(state);
+    expect(dot.getAttribute("role")).toBe("img");
+    expect(dot.getAttribute("aria-label")).toBe(label);
+    expect(dot.getAttribute("title")).toBe(label);
+  });
+  it("keeps unobserved status gray and a fresh observation valid through 30 seconds", async () => {
+    const { agentDotState } = await agentsModule();
+    expect(agentDotState({ status: "idle" }, Date.parse(checked)).state).toBe("offline");
+    expect(agentDotState({ status: "idle", lastCheckedAt: checked }, Date.parse(checked) + 30000).state).toBe("idle");
+  });
+});
+
+it("toggles shared card disclosures by blank click or keyboard and ignores nested actions", async () => {
+  const { bindCardDisclosure } = await agentsModule();
+  const doc = new TestDocument();
+  const card = doc.createElement("article");
+  const panel = doc.createElement("div");
+  const button = doc.createElement("button");
+  card.append(button, panel);
+  bindCardDisclosure({ card, panel, id: "test-panel", label: "助理甲", expanded: false });
+  expect(panel.hidden).toBe(true);
+  card.click();
+  expect(panel.hidden).toBe(false);
+  const nested = new Event("click");
+  Object.defineProperty(nested, "target", { value: button });
+  card.dispatchEvent(nested);
+  expect(panel.hidden).toBe(false);
+  card.keydown("Enter");
+  expect(panel.hidden).toBe(true);
+  card.keydown(" ");
+  expect(panel.hidden).toBe(false);
+});
+
+it("uses current health for the dot and confines failed-call evidence to folded diagnostics", async () => {
+  const {agentDotState, appendAgentDiagnostics} = await agentsModule();
+  const documentRef = new TestDocument();
+  const panel = documentRef.createElement("div");
+  const checkedAt = new Date().toISOString();
+  const agent = {status: "idle", statusLabel: "空闲", healthStatus: "online", lastCheckedAt: checkedAt,
+    healthCheckedAt: checkedAt, recentInvocation: {status: "failed", completedAt: checkedAt, errorCode: "PROVIDER_TIMEOUT", publicError: "调用超时。", source: "gateway_invocation_history"}};
+  expect(agentDotState(agent).state).toBe("idle");
+  appendAgentDiagnostics(documentRef, panel, agent, agentDotState(agent));
+  expect(panel.textContent).toContain("最近调用：失败");
+  expect(panel.textContent).toContain("调用超时。");
+  expect(panel.textContent).toContain("调用记录");
+  expect(panel.textContent).toContain(new Date(checkedAt).toLocaleString("zh-CN"));
+  expect(agentDotState({...agent,healthStatus: "offline",status: "problem"}).state).toBe("offline");
+  expect(agentDotState({...agent,healthStatus: "unknown",status: "problem"}).state).toBe("offline");
+  expect(agentDotState({...agent,healthStatus: "degraded",status: "problem"}).state).toBe("error");
+  expect(agentDotState({...agent,status: "working"}).state).toBe("working");
+});
+
+it("does not render raw private failure fields from an untrusted diagnostic object", async () => {
+  const {appendAgentDiagnostics,agentDotState} = await agentsModule();
+  const doc = new TestDocument(), panel = doc.createElement("div");
+  const checkedAt = new Date().toISOString();
+  const agent = {status:"idle",lastCheckedAt:checkedAt,healthStatus:"online",recentInvocation:{status:"failed",completedAt:checkedAt,errorCode:"/home/private/token",publicError:"SENTINEL_PRIVATE_SECRET",source:"provider-profile:private"}};
+  appendAgentDiagnostics(doc,panel,agent,agentDotState(agent));
+  expect(panel.textContent).not.toMatch(/SENTINEL_PRIVATE|provider-profile:|\/home|token/);
+  expect(agentDotState({...agent,lastCheckedAt:new Date(Date.now()+6000).toISOString()}).state).toBe("offline");
 });

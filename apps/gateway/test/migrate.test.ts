@@ -26,7 +26,7 @@ describe("Gateway migration-only CLI", () => {
   });
 
   it.each(["fresh", "v14"])(
-    "migrates a %s database to exact V15 and replays idempotently",
+    "migrates a %s database to exact V23 and replays idempotently",
     (fixture) => {
       directory = mkdtempSync(join(tmpdir(), `family-ai-migrate-${fixture}-`));
       const databasePath = join(directory, "gateway.sqlite");
@@ -39,13 +39,13 @@ describe("Gateway migration-only CLI", () => {
         expect(result.status, result.stderr).toBe(0);
         expect(result.stderr).toBe("");
         expect(result.stdout).toBe(
-          '{"schemaVersion":15,"quickCheck":"ok","foreignKeyViolations":0}\n'
+          '{"schemaVersion":23,"quickCheck":"ok","foreignKeyViolations":0}\n'
         );
       }
       const database = openGatewayDatabase(databasePath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing" });
       expect(database.prepare(
         "SELECT MAX(version) AS version FROM schema_migrations"
-      ).get()).toEqual({ version: 15 });
+      ).get()).toEqual({ version: 23 });
       expect(database.pragma("quick_check", { simple: true })).toBe("ok");
       expect(database.pragma("foreign_key_check")).toEqual([]);
       database.close();

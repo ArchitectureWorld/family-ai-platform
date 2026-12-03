@@ -1,0 +1,31 @@
+import {expect,it} from 'vitest';
+import {codeEvidenceResponseSchema,codeNormalizedStructureSchema} from '../src/codeSource.js';
+import {scopedGraphSliceSchema} from '../src/graphSlice.js';
+const hash='a'.repeat(64),workflowId='00000000-0000-4000-8000-000000000001',sourceId='codebase:00000000-0000-4000-8000-000000000002';
+const folder={id:'brain:code:folder',type:'CodeFolder',label:'api',path:'api',qualified_name:'api',signature:'',native_kind:'Folder'};
+const edge={id:'brain:code:contains',type:'CODE_CONTAINS',from_id:folder.id,to_id:'brain:code:file',native_kind:'CONTAINS_FILE',runtime_observed:false,sites:[{line:'',strategy:''}]};
+function anchor(id:string,path:string,kind:string,qualified:string,fileHash:string|null){return {type:'code_structure',value:{workflow_id:workflowId,source_id:sourceId,source_revision:1,manifest_hash:hash,snapshot_hash:hash,fragment_hash:hash,relative_path:path,qualified_name:qualified,native_kind:kind,stable_object_id:id,file_hash:fileHash}};}
+function evidence(){return {protocolVersion:1,workflowId,sourceId,sourceRevision:1,sourceHash:hash,manifestHash:hash,fragmentId:'fragment:folder',fragmentHash:hash,sourceAnchor:anchor(folder.id,'api','Folder','api',null),structure:folder,stableObjectId:folder.id,nativeKind:'Folder',runtimeObserved:false,file:null};}
+function graph(){
+ const ref=(id:string,path:string,kind:string,qualified:string,fileHash:string|null)=>({source_id:'source:codebase:physical',document_id:null,version_id:hash,content_fragment_id:'fragment:'+id,source_anchor:anchor(id,path,kind,qualified,fileHash)});
+ const common={graph:'me_brain',authority:'human_confirmed',confirmation_status:'human_confirmed',valid_from:null,valid_to:null,sensitivity:'project_private'};
+ const parent={...common,schema_version:'graph-node/0.1',status:'current',id:folder.id,type:folder.type,label:folder.label,properties:{path:folder.path,native_kind:folder.native_kind,qualified_name:folder.qualified_name,signature:''},source_refs:[ref(folder.id,'api','Folder','api',null)]};
+ const file={...parent,id:edge.to_id,type:'CodeFile',label:'service.py',properties:{path:'api/service.py',native_kind:'File',qualified_name:'api.service.__file__',signature:''},source_refs:[ref(edge.to_id,'api/service.py','File','api.service.__file__',hash)]};
+ const contains={...common,schema_version:'graph-edge/0.1',id:edge.id,type:'CODE_CONTAINS',from_id:parent.id,to_id:file.id,properties:{native_kind:'CONTAINS_FILE',runtime_observed:false},confidence:1,source_refs:[ref(edge.id,'api','CONTAINS_FILE','api',null)]};
+ return {protocolVersion:1,workflowId,graphRevision:1,sourceWatermarks:[{sourceId,sourceRevision:1,contentHash:hash}],candidates:[],reviewHistory:[],graphSlice:{schema_version:'graph-slice/0.1',slice_id:'slice:folder',root_ids:[],summary:'',excluded:{superseded:[],unauthorized:[]},truncated:false,graph:'me_brain',as_of_time:'2026-10-07T00:00:00Z',nodes:[parent,file],edges:[contains],evidence_handles:[]}};
+}
+it('preserves native directories and real containment as distinct static code structure',()=>{expect(codeNormalizedStructureSchema.parse(folder)).toEqual(folder);expect(codeNormalizedStructureSchema.parse(edge)).toEqual(edge);expect(codeNormalizedStructureSchema.safeParse({...folder,native_kind:'File'}).success).toBe(false);expect(codeNormalizedStructureSchema.safeParse({...edge,type:'STATIC_CALLS'}).success).toBe(false);});
+it('binds directory evidence to exact immutable manifest/fragment with no invented file',()=>{const value=evidence();expect(codeEvidenceResponseSchema.parse(value)).toEqual(value);for(const patch of [{file:{relativePath:'api',fileHash:hash,text:'fake'},sourceAnchor:anchor(folder.id,'api','Folder','api',hash)},{structure:{...folder,path:'../api'}},{structure:{...folder,signature:'fake()'}}])expect(codeEvidenceResponseSchema.safeParse({...value,...patch}).success).toBe(false);});
+it('requires real immediate Folder containment and rejects folder calls/dependencies',()=>{const value=graph();expect(scopedGraphSliceSchema.safeParse(value).success).toBe(true);for(const patch of [{source_refs:[{...value.graphSlice.nodes[1]!.source_refs[0]!,source_anchor:anchor(edge.to_id,'other/service.py','File','other.service.__file__',hash)}]},{type:'CodeSymbol',properties:{...value.graphSlice.nodes[1]!.properties,native_kind:'Function'}}])expect(scopedGraphSliceSchema.safeParse({...value,graphSlice:{...value.graphSlice,nodes:[value.graphSlice.nodes[0],{...value.graphSlice.nodes[1],...patch}]}}).success).toBe(false);for(const kind of ['CALLS','USES','IMPORTS']){const bad={...value.graphSlice.edges[0],type:kind==='CALLS'?'STATIC_CALLS':'STATIC_DEPENDS_ON',properties:{native_kind:kind,runtime_observed:false},source_refs:[{...value.graphSlice.edges[0]!.source_refs[0],source_anchor:anchor(edge.id,'api',kind,'api',null)}]};expect(scopedGraphSliceSchema.safeParse({...value,graphSlice:{...value.graphSlice,edges:[bad]}}).success).toBe(false);}});
+
+it('uses exact current support paths for explicitly aliased files while retaining historical canonical origin',()=>{
+ const value=graph();value.graphSlice.nodes[1]!.properties.path='old/service.py';value.graphSlice.nodes[1]!.properties.qualified_name='old.service.__file__';
+ expect(scopedGraphSliceSchema.safeParse(value).success).toBe(true);
+ for(const field of ['source_revision','source_id','snapshot_hash','manifest_hash','workflow_id']){
+  const bad=structuredClone(value);const anchor=bad.graphSlice.nodes[1]!.source_refs[0]!.source_anchor.value;
+  Object.assign(anchor,{[field]:field==='source_revision'?2:field.endsWith('hash')?'b'.repeat(64):field==='workflow_id'?'00000000-0000-4000-8000-000000000003':'codebase:00000000-0000-4000-8000-000000000004'});
+  expect(scopedGraphSliceSchema.safeParse(bad).success).toBe(false);
+ }
+ const other=structuredClone(value);other.graphSlice.nodes[1]!.source_refs[0]!.source_anchor.value.relative_path='other/service.py';expect(scopedGraphSliceSchema.safeParse(other).success).toBe(false);
+});
+it('rejects missing or non-directory endpoints without throwing',()=>{const value=graph();value.graphSlice.edges[0]!.to_id='brain:code:missing';value.graphSlice.edges[0]!.properties.native_kind='CALLS';expect(()=>scopedGraphSliceSchema.safeParse(value)).not.toThrow();expect(scopedGraphSliceSchema.safeParse(value).success).toBe(false);});

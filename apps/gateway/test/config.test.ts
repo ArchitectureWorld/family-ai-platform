@@ -71,7 +71,7 @@ function realEnvironment(fixture = runtimeFixture()): NodeJS.ProcessEnv {
     FAMILY_AI_HERMES_EXECUTABLE: fixture.executable,
     FAMILY_AI_HERMES_JARVIS_HOME: fixture.jarvisHome,
     FAMILY_AI_HERMES_PERSONAL_HOME: fixture.personalHome,
-    FAMILY_AI_HERMES_PROFILES: "ZZH,nsy",
+    FAMILY_AI_HERMES_PROFILES: "ZZH,profile_b",
     FAMILY_AI_HERMES_PRIVATE_INPUT_MODE: "disabled",
     FAMILY_AI_CODEX_EXECUTABLE: fixture.executable,
     FAMILY_AI_CODEX_WORKING_DIRECTORY: fixture.codexWorkingDirectory
@@ -169,7 +169,7 @@ describe("Gateway configuration", () => {
     for (const value of [
       "https://127.0.0.1:3000",
       "http://example.com:3000",
-      "http://user:password@127.0.0.1:3000"
+      "http://test-user:test-password@127.0.0.1:3000"
     ]) {
       expect(() => loadGatewayConfig({
         GATEWAY_DEVICE_TOKEN: token,
@@ -188,7 +188,7 @@ describe("Gateway configuration", () => {
     expect(() =>
       loadGatewayConfig({
         GATEWAY_DEVICE_TOKEN: token,
-        GATEWAY_HOST: "192.168.1.8"
+        GATEWAY_HOST: "10.80.1.8"
       })
     ).toThrow("loopback");
   });
@@ -268,6 +268,12 @@ describe("Gateway configuration", () => {
       GATEWAY_PRODUCTION_ADMIN_ENTRY_PATH: entryPath,
       GATEWAY_PRODUCTION_ADMIN_ACTIVATION_PATH: activationPath
     });
+    const secondary = { ...realEnvironment(), GATEWAY_MODE: "production", GATEWAY_ADMIN_WEB_ENABLED: "1", GATEWAY_ADMIN_WEB_ORIGIN: "https://admin.example:8793", GATEWAY_PRODUCTION_ADMIN_ENTRY_PATH: entryPath, GATEWAY_PRODUCTION_ADMIN_ACTIVATION_PATH: activationPath, GATEWAY_ADMIN_WEB_ADDITIONAL_ORIGIN: "https://10.80.1.3:18444" };
+    expect(loadGatewayConfig(secondary).additionalAdminWebOrigin).toBe("https://10.80.1.3:18444");
+    for (const origin of ["http://10.80.1.3:18444", "https://10.80.1.3:18444/admin", "https://test-user:test-password@10.80.1.3:18444", "*"]) {
+      expect(() => loadGatewayConfig({ ...secondary, GATEWAY_ADMIN_WEB_ADDITIONAL_ORIGIN: origin })).toThrow();
+    }
+    expect(() => loadGatewayConfig({ ...secondary, GATEWAY_ADMIN_WEB_ENABLED: "0" })).toThrow("Additional admin origin requires");
     expect(enabled).toMatchObject({
       adminWebEnabled: true,
       productionAdminEntryPath: entryPath,
@@ -332,7 +338,7 @@ describe("Gateway configuration", () => {
     }
   });
 
-  it("registers exactly 朱宁, 于途, and 乔晶晶 through Broker profiles", async () => {
+  it("registers exactly 家庭管家, 助理甲, and 助理乙 through Broker profiles", async () => {
     const runtime = buildProviderRuntime(
       loadGatewayConfig(await brokerEnvironment()).providerRuntime
     );
@@ -341,19 +347,19 @@ describe("Gateway configuration", () => {
     expect(runtime.agents).toEqual([
       {
         agentRef: "agent:hermes-jarvis",
-        displayName: "朱宁",
+        displayName: "家庭管家",
         providerProfileRef: "provider-profile:broker-jarvis",
         providerKind: "hermes"
       },
       {
         agentRef: "agent:hermes-zzh",
-        displayName: "于途",
+        displayName: "助理甲",
         providerProfileRef: "provider-profile:broker-zzh",
         providerKind: "hermes"
       },
       {
         agentRef: "agent:hermes-nsy",
-        displayName: "乔晶晶",
+        displayName: "助理乙",
         providerProfileRef: "provider-profile:broker-nsy",
         providerKind: "hermes"
       }
@@ -381,7 +387,7 @@ describe("Gateway configuration", () => {
         executable: fixture.executable,
         jarvisHome: fixture.jarvisHome,
         personalHome: fixture.personalHome,
-        profiles: ["zzh", "nsy"],
+        profiles: ["profile_a", "profile_b"],
         privateInputMode: "disabled"
       },
       codex: {
@@ -437,7 +443,7 @@ describe("Gateway configuration", () => {
   it("normalizes Hermes Profile names and rejects normalized collisions", () => {
     expect(() => loadGatewayConfig({
       ...realEnvironment(),
-      FAMILY_AI_HERMES_PROFILES: "ZZH,zzh"
+      FAMILY_AI_HERMES_PROFILES: "ZZH,profile_a"
     })).toThrow("runtime configuration");
     expect(() => loadGatewayConfig({
       ...realEnvironment(),
@@ -445,7 +451,7 @@ describe("Gateway configuration", () => {
     })).toThrow("runtime configuration");
     expect(() => loadGatewayConfig({
       ...realEnvironment(),
-      FAMILY_AI_HERMES_PROFILES: "Jarvis,zzh"
+      FAMILY_AI_HERMES_PROFILES: "Jarvis,profile_a"
     })).toThrow("runtime configuration");
   });
 
@@ -519,32 +525,32 @@ describe("Gateway configuration", () => {
 
   it("composes deterministic Agent and Provider refs for every real runtime", () => {
     const environment = realEnvironment();
-    environment.FAMILY_AI_HERMES_PROFILES = "ZZH,nsy,zzg";
+    environment.FAMILY_AI_HERMES_PROFILES = "ZZH,profile_b,profile_c";
     const runtime = buildProviderRuntime(
       loadGatewayConfig(environment).providerRuntime
     );
     expect(runtime.agents).toEqual([
       {
         agentRef: "agent:hermes-jarvis",
-        displayName: "朱宁",
+        displayName: "家庭管家",
         providerProfileRef: "provider-profile:hermes-jarvis",
         providerKind: "hermes"
       },
       {
         agentRef: "agent:hermes-zzh",
-        displayName: "于途",
+        displayName: "助理甲",
         providerProfileRef: "provider-profile:hermes-zzh",
         providerKind: "hermes"
       },
       {
         agentRef: "agent:hermes-nsy",
-        displayName: "乔晶晶",
+        displayName: "助理乙",
         providerProfileRef: "provider-profile:hermes-nsy",
         providerKind: "hermes"
       },
       {
         agentRef: "agent:hermes-zzg",
-        displayName: "zzg",
+        displayName: "profile_c",
         providerProfileRef: "provider-profile:hermes-zzg",
         providerKind: "hermes"
       },

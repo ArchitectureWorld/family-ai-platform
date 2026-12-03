@@ -23,7 +23,7 @@ export const AGENT_TARGETS = [
     agentRef: "agent:hermes-jarvis",
     home: join(YOURAN_HOME, ".hermes"),
     profile: "default",
-    displayName: "朱宁",
+    displayName: "家庭管家",
     serviceName: "hermes-gateway.service",
     system: true,
     sessionScope: "jarvis"
@@ -31,20 +31,20 @@ export const AGENT_TARGETS = [
   {
     agentRef: "agent:hermes-zzh",
     home: join(YOURAN_HOME, "hermes-personal-assistants"),
-    profile: "zzh",
-    displayName: "于途",
+    profile: "profile_a",
+    displayName: "助理甲",
     serviceName: "hermes-personal-assistants.service",
     system: false,
-    sessionScope: "zzh"
+    sessionScope: "profile_a"
   },
   {
     agentRef: "agent:hermes-nsy",
     home: join(YOURAN_HOME, "hermes-personal-assistants"),
-    profile: "nsy",
-    displayName: "乔晶晶",
+    profile: "profile_b",
+    displayName: "助理乙",
     serviceName: "hermes-personal-assistants.service",
     system: false,
-    sessionScope: "nsy"
+    sessionScope: "profile_b"
   }
 ] as const satisfies readonly AgentTarget[];
 
@@ -57,9 +57,10 @@ export function resolveAgentTarget(agentRef: string): AgentTarget | undefined {
 
 export function agentDescriptors(
   statuses: ReadonlyMap<string, AgentAvailability>,
-  observedAt: Date
+  observedAt: Date,
+  dsh: readonly {agentRef:string;displayName:string;status:AgentAvailability}[] = []
 ): AgentDescriptorV1[] {
-  return AGENT_TARGETS.map((target) =>
+  const hermes = AGENT_TARGETS.map((target) =>
     agentDescriptorV1Schema.parse({
       protocolVersion: 1,
       agentRef: target.agentRef,
@@ -72,6 +73,7 @@ export function agentDescriptors(
       observedAt: observedAt.toISOString()
     })
   );
+  return [...hermes,...dsh.map(target=>agentDescriptorV1Schema.parse({protocolVersion:1,agentRef:target.agentRef,displayName:target.displayName,kind:'agent',runtime:'dsh-local',status:target.status,capabilities:['chat','session-resume'],system:false,observedAt:observedAt.toISOString()}))];
 }
 
 function profileConfigPath(target: AgentTarget): string {

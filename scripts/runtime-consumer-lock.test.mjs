@@ -1,0 +1,22 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {validateStopAdmission,checkStopped} from './runtime-stop-live.mjs';
+import {requireConsumerLock} from './runtime-consumer-lock.mjs';
+const now=Date.now(), h=c=>c.repeat(64);
+function evidence(){return {manifestKind:'runtime-stop-evidence-v1',formatVersion:1,scope:'fixture-rehearsal',phase:'fixture-source-snapshot',releaseId:'fixture-release',expectedPreflightSha256:h('a'),capturedAt:new Date(now-1000).toISOString(),expiresAt:new Date(now+299000).toISOString(),controller:{kind:'docker-compose',projectName:'fixture-project',service:'gateway',containerId:h('b'),imageId:'sha256:'+h('c'),createdAt:'2026-01-01T00:00:00Z',configSha256:h('d')},expectedBind:'none',listenerAbsent:true};}
+test('strict admission accepts only fresh valid fixture evidence',()=>assert.equal(validateStopAdmission(evidence(),now).formatVersion,1));
+for(const value of ['invalid',null,0,'2026-02-30T00:00:00Z'])test('bad expiry cannot bypass admission '+value,()=>{const e=evidence();e.expiresAt=value;assert.throws(()=>validateStopAdmission(e,now));});
+test('expiry boundary and future capture reject',()=>{const e=evidence();e.expiresAt=new Date(now).toISOString();assert.throws(()=>validateStopAdmission(e,now));e.capturedAt=new Date(now+6000).toISOString();e.expiresAt=new Date(now+306000).toISOString();assert.throws(()=>validateStopAdmission(e,now));});
+test('unsupported v2 is not downgraded',()=>assert.throws(()=>validateStopAdmission({...evidence(),formatVersion:2},now),/STOP_EVIDENCE_VERSION_UNSUPPORTED/));
+test('formal claims fail without coverage of all runtime writers',()=>{const e=evidence();e.scope='formal-production';e.phase='prepare-backup';e.expectedBind='127.0.0.1:8790';assert.throws(()=>validateStopAdmission(e,now),/FORMAL_WRITER_SCOPE_UNVERIFIED/);});
+test('unknown controller kind rejects before live command',()=>{const e=evidence();e.controller.kind='shell';assert.throws(()=>checkStopped(e),/INPUT_INVALID/);});
+test('direct Node consumer cannot use an environment boolean as lock evidence',()=>{assert.throws(()=>requireConsumerLock('snapshot','snapshot',['/synthetic/data/gateway.sqlite'],{FAMILY_RUNTIME_LOCK_CONTEXT:'true'}),/RUNTIME_LOCK_CONTEXT_INVALID/);assert.throws(()=>requireConsumerLock('snapshot','snapshot',['/synthetic/data/gateway.sqlite'],{}),/RUNTIME_LOCK_CONTEXT_INVALID/);});
+
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+const fixed=(name,args)=>spawnSync(process.execPath,[fileURLToPath(new URL(name,import.meta.url)),...args],{encoding:'utf8',env:{...process.env,FAMILY_RUNTIME_LOCK_CONTEXT:''}});
+const common=['--scope','fixture-rehearsal','--phase','fixture-source-snapshot','--release-id','fixture-release','--preflight','/synthetic/preflight','--expected-preflight-sha256','a'.repeat(64),'--stop-evidence','/synthetic/stop'];
+test('direct snapshot entry fails before reading preflight without actual inherited lock',()=>{const r=fixed('./runtime-snapshot.mjs',['create',...common,'--runtime-root','/synthetic/runtime','--output-root','/synthetic/output','--backup-tool-manifest','/synthetic/tools','--expected-backup-tool-manifest-sha256','b'.repeat(64)]);assert.notEqual(r.status,0);assert.match(r.stderr,/RUNTIME_LOCK_CONTEXT_INVALID/);assert.doesNotMatch(r.stderr,/PREFLIGHT_MISSING/);});
+test('direct restore entry fails before reading preflight without actual inherited locks',()=>{const args=common.map(x=>x==='fixture-source-snapshot'?'restore-previous':x);const r=fixed('./runtime-restore.mjs',[...args,'--exchange-capability','/synthetic/exchange','--snapshot','/synthetic/snapshot','--target-runtime-root','/synthetic/runtime','--client-rollback-mode','previous-native','--receipt','/synthetic/receipt']);assert.notEqual(r.status,0);assert.match(r.stderr,/RUNTIME_LOCK_CONTEXT_INVALID/);assert.doesNotMatch(r.stderr,/PREFLIGHT_MISSING/);});
+
+test('direct restore rejects recovery before reading inputs or obtaining lock',()=>{const args=common.map(x=>x==='fixture-source-snapshot'?'restore-previous':x);const r=fixed('./runtime-restore.mjs',[...args,'--exchange-capability','/synthetic/exchange','--snapshot','/synthetic/snapshot','--target-runtime-root','/synthetic/runtime','--client-rollback-mode','read-only-recovery','--receipt','/synthetic/receipt']);assert.match(r.stderr,/RECOVERY_REENTRY_UNSUPPORTED/);assert.doesNotMatch(r.stderr,/PREFLIGHT_MISSING|RUNTIME_LOCK_CONTEXT_INVALID/);});

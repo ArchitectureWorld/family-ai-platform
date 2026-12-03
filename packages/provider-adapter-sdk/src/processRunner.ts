@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
+import { ControlledProcessTree } from "./processTree.js";
 
 export type ControlledProcessErrorCode =
   | "INVALID_OPTIONS"
+  | "TERMINATION_FAILED"
   | "SPAWN_FAILED"
   | "STDOUT_LIMIT_EXCEEDED"
   | "STDERR_LIMIT_EXCEEDED";
@@ -30,6 +32,8 @@ export interface ControlledProcessOptions {
   maxStderrBytes: number;
   maxStdinBytes?: number;
   maxConcurrency?: number;
+  /** Persist invocation fencing before any controlled process termination. */
+  onBeforeTerminate?: () => void;
 }
 
 export interface ControlledProcessResult {
@@ -215,10 +219,17 @@ export async function runControlledProcess(
 
       const terminate = (): Promise<void> => {
         if (terminationPromise) return terminationPromise;
-        signalProcessGroup(child, "SIGTERM");
+        try { options.onBeforeTerminate?.(); } catch {
+          // Teardown must still release the process even if durable storage failed.
+          limitError ??= new ControlledProcessError("TERMINATION_FAILED");
+        }
+        const tree=child.pid!==undefined && process.platform==="linux"?new ControlledProcessTree(child.pid):undefined;
+        tree?.snapshot();
+        if(tree)tree.signal("SIGTERM");else signalProcessGroup(child,"SIGTERM");
         terminationPromise = new Promise((done) => {
-          setTimeout(() => {
-            signalProcessGroup(child, "SIGKILL");
+          setTimeout(async () => {
+            if(tree)tree.signal("SIGKILL");else signalProcessGroup(child,"SIGKILL");
+            if(tree && !(await tree.waitForExit()))limitError ??= new ControlledProcessError("TERMINATION_FAILED");
             done();
           }, terminationGraceMs);
         });

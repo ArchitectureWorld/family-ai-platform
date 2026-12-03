@@ -6,6 +6,7 @@ import { FamilyDomainRepository } from "../src/familyDomain.js";
 import { openGatewayDatabase, sha256, type GatewayDatabase } from "../src/database.js";
 import { MobilePairingRepository } from "../src/mobilePairing.js";
 import { EntrySessionAuthenticator } from "../src/entrySessionAuth.js";
+import { MobileDeviceSummaryRepository } from "../src/mobileDeviceSummary.js";
 import { WebEntryRepository } from "../src/webEntry.js";
 
 const EXISTING_CREDENTIAL = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBE";
@@ -69,6 +70,26 @@ describe("Web Entry repository", () => {
   afterEach(() => {
     db.close();
     rmSync(directory, { recursive: true, force: true });
+  });
+
+  it("counts active paired browser and mobile terminals while excluding revoked or non-personal bindings", () => {
+    const summary = new MobileDeviceSummaryRepository(db);
+    const before = summary.activePersonalDeviceCount(familyRef, ownerPersonRef);
+    expect(before).toBe(0);
+    const result = web.claimPairing({ ...claim, pairingRef });
+    expect(summary.activePersonalDeviceCount(familyRef, ownerPersonRef)).toBe(before + 1);
+    web.claimPairing({ ...claim, pairingRef });
+    expect(summary.activePersonalDeviceCount(familyRef, ownerPersonRef)).toBe(before + 1);
+    db.prepare("UPDATE managed_devices SET terminal_type = 'mobile' WHERE device_ref = ?").run(result.deviceRef);
+    expect(summary.activePersonalDeviceCount(familyRef, ownerPersonRef)).toBe(before + 1);
+    db.prepare("UPDATE entry_bindings SET status = 'revoked' WHERE entry_binding_ref = ?").run(result.entryBindingRef);
+    expect(summary.activePersonalDeviceCount(familyRef, ownerPersonRef)).toBe(before);
+    db.prepare("UPDATE entry_bindings SET status = 'active' WHERE entry_binding_ref = ?").run(result.entryBindingRef);
+    db.prepare("UPDATE device_bindings SET status = 'revoked' WHERE device_ref = ?").run(result.deviceRef);
+    expect(summary.activePersonalDeviceCount(familyRef, ownerPersonRef)).toBe(before);
+    db.prepare("UPDATE device_bindings SET status = 'active' WHERE device_ref = ?").run(result.deviceRef);
+    db.prepare("UPDATE managed_devices SET status = 'revoked' WHERE device_ref = ?").run(result.deviceRef);
+    expect(summary.activePersonalDeviceCount(familyRef, ownerPersonRef)).toBe(before);
   });
 
   it("claims real web/browser Device and issues a Personal Entry Session", () => {

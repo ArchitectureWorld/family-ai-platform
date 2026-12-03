@@ -1,6 +1,7 @@
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createAgentBroker } from "./server.js";
+import { loadDshStartup } from "./dshStartup.js";
 
 export * from "./catalog.js";
 export * from "./server.js";
@@ -23,7 +24,9 @@ export async function startAgentBrokerFromEnvironment(): Promise<void> {
   const runtimeDirectory =
     process.env.RUNTIME_DIRECTORY ??
     `/run/user/${uid}/family-ai-agent-broker`;
+  const dsh = await loadDshStartup(process.env.DSH_TARGETS_FILE);
   const broker = createAgentBroker({
+    ...dsh,
     runtimeDirectory,
     socketPath: join(runtimeDirectory, "agent-broker.sock"),
     executable: HERMES_PYTHON,

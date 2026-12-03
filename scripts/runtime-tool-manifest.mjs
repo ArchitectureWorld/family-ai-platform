@@ -16,6 +16,22 @@ import {
 
 const PREFIX = "RUNTIME_TOOL_MANIFEST_FAILED";
 const toolPaths = [
+  "scripts/runtime_admin_restore.py",
+  "scripts/runtime_anchored_admin_barrier.py",
+  "scripts/runtime-nginx-route-observation.mjs",
+  "scripts/runtime_admin_barrier.py",
+  "scripts/runtime_existing_lock.py",
+  "scripts/runtime_locked_consumer.py",
+  "scripts/runtime-consumer-lock.mjs",
+  "scripts/runtime-stop-live.mjs",
+  "scripts/runtime-stop-network-observation.mjs",
+  "scripts/release-readonly-policy.mjs",
+  "scripts/runtime-stop-lease.mjs",
+  "scripts/release-controller-model.mjs",
+  "scripts/release-controller-store.mjs",
+  "apps/gateway/src/gatewayExecutionMode.ts",
+  "apps/gateway/src/maintenanceApp.ts",
+
   "scripts/runtime-release-lib.mjs",
   "scripts/runtime-tool-manifest.mjs",
   "scripts/runtime-backup-preflight.mjs",

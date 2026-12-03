@@ -1,7 +1,7 @@
 {
   "formatVersion": 1,
   "capabilitySetId": "protected-wal-recovery-v1",
-  "schemaHead": 15,
+  "schemaHead": 23,
   "clientDatabaseVersion": 2,
   "databaseNameScheme": "identity-scoped-v2",
   "gatewayDatabaseFlockV1": true,

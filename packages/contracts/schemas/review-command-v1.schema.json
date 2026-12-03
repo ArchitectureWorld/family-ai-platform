@@ -1,0 +1,642 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "protocolVersion": {
+      "type": "number",
+      "const": 1
+    },
+    "workflowId": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+    },
+    "graphNamespace": {
+      "type": "string",
+      "enum": [
+        "me_brain",
+        "me_who"
+      ]
+    },
+    "sourceId": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^canvas:session:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+        },
+        {
+          "type": "string",
+          "pattern": "^codebase:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+        },
+        {
+          "type": "string",
+          "pattern": "^canvas:artifact:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+        }
+      ]
+    },
+    "sourceRevision": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    },
+    "sourceHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "changeId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "expectedPayloadHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "commandKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "reject",
+        "withdraw",
+        "withdraw_support"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "removalConfirmation": {
+      "type": "object",
+      "properties": {
+        "assessment": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "baseScanId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "scanId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "baseSourceRevision": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "sourceRevision": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "baseContentHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "contentHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "scanScope": {
+                  "type": "string",
+                  "const": "session_transcript"
+                },
+                "scanMode": {
+                  "type": "string",
+                  "const": "full_snapshot"
+                },
+                "parserVersion": {
+                  "type": "string",
+                  "const": "canvas-process/1"
+                },
+                "authorizationFingerprint": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "baseExpectedCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                },
+                "expectedCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                },
+                "receivedCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                },
+                "coverage": {
+                  "type": "string",
+                  "const": "complete"
+                },
+                "completionMarker": {
+                  "type": "boolean",
+                  "const": true
+                },
+                "missingMessageIds": {
+                  "minItems": 1,
+                  "maxItems": 1000,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  "uniqueItems": true
+                },
+                "targetMessageIds": {
+                  "minItems": 1,
+                  "maxItems": 1000,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  "uniqueItems": true
+                },
+                "proofHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                }
+              },
+              "required": [
+                "baseScanId",
+                "scanId",
+                "baseSourceRevision",
+                "sourceRevision",
+                "baseContentHash",
+                "contentHash",
+                "scanScope",
+                "scanMode",
+                "parserVersion",
+                "authorizationFingerprint",
+                "baseExpectedCount",
+                "expectedCount",
+                "receivedCount",
+                "coverage",
+                "completionMarker",
+                "missingMessageIds",
+                "targetMessageIds",
+                "proofHash"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "scanScope": {
+                  "type": "string",
+                  "const": "code_repository"
+                },
+                "scanMode": {
+                  "type": "string",
+                  "const": "full_snapshot"
+                },
+                "parserVersion": {
+                  "type": "string",
+                  "const": "codebase-memory/0.9.0"
+                },
+                "collectorVersion": {
+                  "type": "string",
+                  "const": "0.9.0"
+                },
+                "runtimeObserved": {
+                  "type": "boolean",
+                  "const": false
+                },
+                "baseArtifactId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "artifactId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "baseSourceRevision": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "sourceRevision": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "baseContentHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "contentHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "baseManifestHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "manifestHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "repositoryIdentity": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9._:-]{1,180}$"
+                },
+                "bindingFingerprint": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "authorizationFingerprint": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "baseExpectedCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 20000
+                },
+                "expectedCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 20000
+                },
+                "receivedCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 20000
+                },
+                "coverage": {
+                  "type": "string",
+                  "const": "complete"
+                },
+                "completionMarker": {
+                  "type": "boolean",
+                  "const": true
+                },
+                "missingObjectIds": {
+                  "minItems": 1,
+                  "maxItems": 20000,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^brain:code(?:-edge)?:[a-f0-9]{64}$"
+                  },
+                  "uniqueItems": true
+                },
+                "targetObjectIds": {
+                  "minItems": 1,
+                  "maxItems": 20000,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^brain:code(?:-edge)?:[a-f0-9]{64}$"
+                  },
+                  "uniqueItems": true
+                },
+                "proofHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                }
+              },
+              "required": [
+                "scanScope",
+                "scanMode",
+                "parserVersion",
+                "collectorVersion",
+                "runtimeObserved",
+                "baseArtifactId",
+                "artifactId",
+                "baseSourceRevision",
+                "sourceRevision",
+                "baseContentHash",
+                "contentHash",
+                "baseManifestHash",
+                "manifestHash",
+                "repositoryIdentity",
+                "bindingFingerprint",
+                "authorizationFingerprint",
+                "baseExpectedCount",
+                "expectedCount",
+                "receivedCount",
+                "coverage",
+                "completionMarker",
+                "missingObjectIds",
+                "targetObjectIds",
+                "proofHash"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "scanScope": {
+                  "type": "string",
+                  "const": "document_blocks"
+                },
+                "scanMode": {
+                  "type": "string",
+                  "const": "full_snapshot"
+                },
+                "parserVersion": {
+                  "type": "string",
+                  "const": "canvas-document/1.0.0"
+                },
+                "documentId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "baseSourceId": {
+                  "type": "string",
+                  "pattern": "^canvas:artifact:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "currentSourceId": {
+                  "type": "string",
+                  "pattern": "^canvas:artifact:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "baseArtifactId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "artifactId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "baseSourceRevision": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "sourceRevision": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "baseDocumentRevision": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "documentRevision": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "baseContentHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "contentHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "authorizationFingerprint": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "baseExpectedCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100
+                },
+                "expectedCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100
+                },
+                "receivedCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100
+                },
+                "coverage": {
+                  "type": "string",
+                  "const": "complete"
+                },
+                "completionMarker": {
+                  "type": "boolean",
+                  "const": true
+                },
+                "missingBlockIds": {
+                  "minItems": 1,
+                  "maxItems": 100,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$"
+                  },
+                  "uniqueItems": true
+                },
+                "targetBlockIds": {
+                  "minItems": 1,
+                  "maxItems": 100,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$"
+                  },
+                  "uniqueItems": true
+                },
+                "targetObjectIds": {
+                  "minItems": 1,
+                  "maxItems": 100,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^document:artifact:[0-9a-fA-F-]{36}:block:[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$"
+                  },
+                  "uniqueItems": true
+                },
+                "proofHash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                }
+              },
+              "required": [
+                "scanScope",
+                "scanMode",
+                "parserVersion",
+                "documentId",
+                "baseSourceId",
+                "currentSourceId",
+                "baseArtifactId",
+                "artifactId",
+                "baseSourceRevision",
+                "sourceRevision",
+                "baseDocumentRevision",
+                "documentRevision",
+                "baseContentHash",
+                "contentHash",
+                "authorizationFingerprint",
+                "baseExpectedCount",
+                "expectedCount",
+                "receivedCount",
+                "coverage",
+                "completionMarker",
+                "missingBlockIds",
+                "targetBlockIds",
+                "targetObjectIds",
+                "proofHash"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "contentRemoved": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "assessment",
+        "contentRemoved"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "protocolVersion",
+    "workflowId",
+    "sourceId",
+    "sourceRevision",
+    "sourceHash",
+    "changeId",
+    "expectedPayloadHash",
+    "commandKey",
+    "decision",
+    "reason"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "graphNamespace": {
+            "const": "me_who"
+          }
+        },
+        "required": [
+          "graphNamespace"
+        ]
+      },
+      "then": {
+        "properties": {
+          "sourceId": {
+            "type": "string",
+            "pattern": "^canvas:session:"
+          }
+        },
+        "not": {
+          "required": [
+            "removalConfirmation"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "removalConfirmation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "decision": {
+            "const": "withdraw_support"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "removalConfirmation": {
+                  "properties": {
+                    "assessment": {
+                      "properties": {
+                        "scanScope": {
+                          "const": "code_repository"
+                        }
+                      },
+                      "required": [
+                        "scanScope"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "assessment"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "sourceId": {
+                  "type": "string",
+                  "pattern": "^codebase:"
+                }
+              }
+            },
+            "else": {
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "removalConfirmation": {
+                        "properties": {
+                          "assessment": {
+                            "properties": {
+                              "scanScope": {
+                                "const": "document_blocks"
+                              }
+                            },
+                            "required": [
+                              "scanScope"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "sourceId": {
+                        "type": "string",
+                        "pattern": "^canvas:artifact:"
+                      }
+                    }
+                  },
+                  "else": {
+                    "properties": {
+                      "sourceId": {
+                        "type": "string",
+                        "pattern": "^canvas:session:"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

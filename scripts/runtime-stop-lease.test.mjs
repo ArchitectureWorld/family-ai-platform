@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {parseStopEvidence,evaluateStopObservation} from './runtime-stop-lease.mjs';
+const script=fileURLToPath(new URL('./runtime-stop-lease.mjs',import.meta.url));
+const h=c=>c.repeat(64), image=c=>'sha256:'+h(c);
+const NOW=Date.parse('2026-11-17T12:00:00.000Z');
+const stopped=()=>({running:false,restarting:false,paused:false,dead:false,pid:0});
+function fixture(v=2) {
+ const controller={kind:'docker-compose',projectName:'family-fixture',service:'gateway',containerId:h('a'),imageId:image('b'),createdAt:'2026-11-17T10:00:00.123456789Z',configSha256:h('c')};
+ const evidence={manifestKind:'runtime-stop-evidence-v'+v,formatVersion:v,scope:'formal-production',phase:'prepare-backup',releaseId:'release-fixture',expectedPreflightSha256:h('d'),capturedAt:'2026-11-17T11:59:00.000Z',expiresAt:'2026-11-17T12:04:00.000Z',controller};
+ let topology=null,root=null,daemon=null;
+ if(v===1){evidence.expectedBind='127.0.0.1:8790';evidence.listenerAbsent=true;}
+ else {
+  controller.mountsSha256=h('e');controller.networks=[{networkId:h('f'),aliases:['gateway','family-gateway']}];controller.publishedPorts=[];
+  topology={kind:'docker-internal-network',networkId:h('f'),proxyContainerId:h('1'),proxyImageId:image('2'),proxyConfigSha256:h('3'),proxyNetworkIds:[h('f')],targetService:'gateway',targetAlias:'family-gateway',targetPort:8790};
+  root={device:1,inode:100,uid:1000};daemon=h('4');
+  Object.assign(evidence,{topology,runtimeRoot:root,daemonIdentitySha256:daemon,controllerState:stopped()});
+ }
+ return JSON.parse(JSON.stringify({version:1,evidence,expected:{scope:evidence.scope,phase:evidence.phase,releaseId:evidence.releaseId,preflightSha256:evidence.expectedPreflightSha256,expectedBind:v===1?evidence.expectedBind:null,controller,topology,runtimeRoot:root,daemonIdentitySha256:daemon},observed:{capturedAt:'2026-11-17T12:00:00.000Z',expectedBind:v===1?evidence.expectedBind:null,controllers:[{identity:controller,state:stopped()}],topology,runtimeRoot:root,daemonIdentitySha256:daemon,listenerAbsent:v===1?true:null,aliasOwners:v===1?[]:[{networkId:h('f'),alias:'family-gateway',containerIds:[h('a')]}]}}));
+}
+function blocked(mutate,code='INPUT_INVALID',v=2){const f=fixture(v);mutate(f);const r=evaluateStopObservation(f,NOW);assert.equal(r.status,'blocked');assert.ok(r.blockers.includes(code),JSON.stringify(r));return r;}
+for(const v of [1,2])test('valid v'+v+' observation never confers continuous exclusion or authority',()=>{const r=evaluateStopObservation(fixture(v),NOW);assert.equal(r.status,'consistent');assert.equal(r.liveVerified,false);assert.equal(r.continuousWriterExclusion,false);assert.equal(r.deploymentAuthorized,false);assert.deepEqual(r.releaseGates,{R1:false,R2:false,R3:false});});
+test('strict parser accepts existing v1 Docker shape',()=>assert.equal(parseStopEvidence(fixture(1).evidence).formatVersion,1));
+test('parser accepts v1 systemd identity without accessing fragment',()=>{const f=fixture(1);f.evidence.controller={kind:'systemd-user',unit:'family.service',fragmentPath:'/synthetic/family.service',activeState:'inactive'};f.expected.controller=f.evidence.controller;f.observed.controllers=[{identity:f.evidence.controller,state:{activeState:'inactive'}}];assert.equal(evaluateStopObservation(f,NOW).status,'consistent');});
+test('fixture v1 none remains fixture-only',()=>{const f=fixture(1);f.evidence.scope=f.expected.scope='fixture-rehearsal';f.evidence.phase=f.expected.phase='fixture-source-snapshot';f.evidence.expectedBind=f.expected.expectedBind=f.observed.expectedBind='none';assert.equal(evaluateStopObservation(f,NOW).status,'consistent');});
+for(const bad of ['not-a-date','2026-02-30T00:00:00Z','2026-11-17T12:04:00+00:00',null,0])test('invalid expiresAt fails closed '+JSON.stringify(bad),()=>blocked(f=>f.evidence.expiresAt=bad));
+test('expiry exact boundary rejects',()=>blocked(f=>f.evidence.expiresAt='2026-11-17T12:00:00.000Z','EVIDENCE_EXPIRED'));
+test('excess evidence lifetime rejects',()=>blocked(f=>f.evidence.expiresAt='2026-11-17T12:05:00.000Z'));
+test('capture after expiry rejects',()=>blocked(f=>f.evidence.expiresAt='2026-11-17T11:58:00.000Z'));
+test('future capture rejects',()=>blocked(f=>{f.evidence.capturedAt='2026-11-17T12:00:06.000Z';f.evidence.expiresAt='2026-11-17T12:05:06.000Z';},'EVIDENCE_FUTURE'));
+test('five minute admission enforced independently',()=>blocked(f=>{f.evidence.capturedAt='2026-11-17T11:55:00.000Z';f.evidence.expiresAt='2026-11-17T12:00:00.005Z';},'EVIDENCE_EXPIRED',1));
+test('legacy two clock reads within bounded tolerance supported',()=>{const f=fixture(1);f.evidence.expiresAt='2026-11-17T12:04:00.001Z';assert.equal(evaluateStopObservation(f,NOW).status,'consistent');});
+test('invalid evaluator clock rejects',()=>assert.equal(evaluateStopObservation(fixture(),NaN).status,'blocked'));
+for(const key of ['scope','phase','releaseId','preflightSha256'])test('expected authority binding '+key,()=>blocked(f=>{f.expected[key]=key==='scope'?'fixture-rehearsal':key==='phase'?'restore-previous':key==='preflightSha256'?h('9'):'different-release';},'AUTHORITY_MISMATCH'));
+test('unknown phase rejected',()=>blocked(f=>f.evidence.phase='do-anything'));
+test('formal v1 none rejected',()=>blocked(f=>f.evidence.expectedBind='none','INPUT_INVALID',1));
+test('v1 nonloopback rejected',()=>blocked(f=>f.evidence.expectedBind='0.0.0.0:8790','INPUT_INVALID',1));
+test('v1 port out of range rejected',()=>blocked(f=>f.evidence.expectedBind='127.0.0.1:99999','INPUT_INVALID',1));
+test('unknown evidence version rejected',()=>blocked(f=>f.evidence.formatVersion=3));
+test('unknown nested secret field rejected without echo',()=>{const r=blocked(f=>f.evidence.controller.secret='VERY_PRIVATE');assert.ok(!JSON.stringify(r).includes('VERY_PRIVATE'));});
+for(const k of ['running','restarting','paused','dead'])test('observed '+k+' blocks',()=>blocked(f=>f.observed.controllers[0].state[k]=true,'CONTROLLER_NOT_STOPPED'));
+test('observed nonzero pid blocks',()=>blocked(f=>f.observed.controllers[0].state.pid=123,'CONTROLLER_NOT_STOPPED'));
+test('proof cannot claim running controller',()=>blocked(f=>f.evidence.controllerState.running=true,'CONTROLLER_NOT_STOPPED'));
+test('missing state fields rejected',()=>blocked(f=>delete f.observed.controllers[0].state.paused));
+test('target duplicated blocks',()=>blocked(f=>f.observed.controllers.push(structuredClone(f.observed.controllers[0])),'TARGET_NOT_UNIQUE'));
+test('target missing blocks',()=>blocked(f=>f.observed.controllers=[],'TARGET_NOT_UNIQUE'));
+for(const k of ['containerId','imageId','configSha256','mountsSha256'])test('controller '+k+' drift blocks',()=>blocked(f=>f.observed.controllers[0].identity[k]=k==='imageId'?image('9'):h('9'),'CONTROLLER_DRIFT'));
+test('expected controller identity cannot disagree with proof',()=>blocked(f=>f.expected.controller.containerId=h('9'),'CONTROLLER_DRIFT'));
+test('daemon drift blocks',()=>blocked(f=>f.observed.daemonIdentitySha256=h('9'),'DAEMON_DRIFT'));
+test('root inode drift blocks',()=>blocked(f=>f.observed.runtimeRoot.inode=101,'RUNTIME_ROOT_DRIFT'));
+test('root UID drift blocks',()=>blocked(f=>f.observed.runtimeRoot.uid=0,'RUNTIME_ROOT_DRIFT'));
+test('network drift blocks',()=>blocked(f=>f.observed.controllers[0].identity.networks[0].networkId=h('9'),'CONTROLLER_DRIFT'));
+test('proxy drift blocks',()=>blocked(f=>f.observed.topology.proxyConfigSha256=h('9'),'TOPOLOGY_DRIFT'));
+test('target alias must be bound to declared network',()=>blocked(f=>{f.evidence.topology.targetAlias='other';f.expected.topology.targetAlias='other';f.observed.topology.targetAlias='other';},'TOPOLOGY_BINDING_INVALID'));
+test('proxy must join target network',()=>blocked(f=>{for(const t of [f.evidence.topology,f.expected.topology,f.observed.topology])t.proxyNetworkIds=[h('9')];},'TOPOLOGY_BINDING_INVALID'));
+test('proxy cannot be target',()=>blocked(f=>{for(const t of [f.evidence.topology,f.expected.topology,f.observed.topology])t.proxyContainerId=h('a');},'TOPOLOGY_BINDING_INVALID'));
+test('alias collision blocks',()=>blocked(f=>f.observed.aliasOwners[0].containerIds.push(h('9')),'ALIAS_OWNERSHIP_INVALID'));
+test('alias owner absent blocks',()=>blocked(f=>f.observed.aliasOwners=[],'ALIAS_OWNERSHIP_INVALID'));
+test('proxy target port drift blocks',()=>blocked(f=>f.observed.topology.targetPort=8791,'TOPOLOGY_DRIFT'));
+test('internal topology cannot publish host ports',()=>blocked(f=>f.observed.controllers[0].identity.publishedPorts=['8790']));
+test('old observations cannot establish new stop state',()=>blocked(f=>f.observed.capturedAt='2026-11-17T11:59:54.000Z','OBSERVATION_TIME_INVALID'));
+test('observation future beyond tolerance rejects',()=>blocked(f=>f.observed.capturedAt='2026-11-17T12:00:06.000Z','OBSERVATION_TIME_INVALID'));
+test('listener present invalidates v1',()=>blocked(f=>f.observed.listenerAbsent=false,'LISTENER_PRESENT',1));
+test('v1 systemd active state blocks',()=>{const f=fixture(1);f.evidence.controller={kind:'systemd-system',unit:'family.service',fragmentPath:null,activeState:'inactive'};f.expected.controller=f.evidence.controller;f.observed.controllers=[{identity:f.evidence.controller,state:{activeState:'active'}}];assert.ok(evaluateStopObservation(f,NOW).blockers.includes('CONTROLLER_NOT_STOPPED'));});
+test('malformed fragment identity does not echo private text',()=>{const e=fixture(1).evidence;e.controller={kind:'systemd-user',unit:'family.service',fragmentPath:'secret-value',activeState:'inactive'};assert.throws(()=>parseStopEvidence(e),e=>e.message==='INPUT_INVALID');});
+// CLI is executed, not mocked. Inputs are synthetic and no live adapter exists.
+const cli=(input,args=[])=>spawnSync(process.execPath,[script,...args],{input:typeof input==='string'?input:JSON.stringify(input),encoding:'utf8',timeout:5000});
+test('real CLI accepts current synthetic observation and retains safety flags',()=>{const f=fixture();const now=Date.now();f.evidence.capturedAt=new Date(now-1000).toISOString();f.evidence.expiresAt=new Date(now+299000).toISOString();f.observed.capturedAt=new Date(now+1000).toISOString();const r=cli(f);assert.equal(r.status,0,r.stderr);assert.equal(JSON.parse(r.stdout).continuousWriterExclusion,false);});
+for(const arg of ['stop','--docker','--output','--now'])test('CLI rejects action '+arg,()=>{const r=cli('',[arg]);assert.equal(r.status,2);assert.deepEqual(JSON.parse(r.stdout).blockers,['CLI_ARGUMENTS_INVALID']);assert.equal(r.stderr,'');});
+test('malformed JSON does not leak input',()=>{const r=cli('VERY_PRIVATE invalid');assert.equal(r.status,2);assert.ok(!r.stdout.includes('VERY_PRIVATE'));assert.equal(r.stderr,'');});
+test('oversize CLI input bounded',()=>{const r=cli(' '.repeat(1024*1024+1));assert.equal(r.status,2);assert.deepEqual(JSON.parse(r.stdout).blockers,['INPUT_TOO_LARGE']);});
+test('import has no CLI effect',()=>{const r=spawnSync(process.execPath,['--input-type=module','-e',`await import(${JSON.stringify(new URL('./runtime-stop-lease.mjs',import.meta.url).href)});console.log('imported')`],{encoding:'utf8'});assert.equal(r.status,0);assert.equal(r.stdout,'imported\n');assert.equal(r.stderr,'');});
+test('legacy bind must match expected and observed bind',()=>{const f=fixture(1);f.expected.expectedBind='127.0.0.1:8790';f.observed.expectedBind='127.0.0.1:8791';assert.ok(evaluateStopObservation(f,NOW).blockers.includes('BIND_DRIFT'));});
+test('internal topology rejects a claimed listener observation',()=>{const f=fixture();f.expected.expectedBind=null;f.observed.expectedBind=null;f.observed.listenerAbsent=false;assert.equal(evaluateStopObservation(f,NOW).status,'blocked');});
+test('network order alone does not change identity',()=>{const f=fixture();for(const c of [f.evidence.controller,f.expected.controller,f.observed.controllers[0].identity])c.networks.push({networkId:h('9'),aliases:['extra']});f.observed.controllers[0].identity.networks.reverse();assert.equal(evaluateStopObservation(f,NOW).status,'consistent');});
+test('unknown top-level input fails closed',()=>blocked(f=>f.credentials='PRIVATE'));
+test('overlong aliases reject',()=>blocked(f=>f.observed.controllers[0].identity.networks[0].aliases=['a'.repeat(129)]));
+test('too many controllers rejects before classification',()=>blocked(f=>f.observed.controllers=Array.from({length:33},()=>f.observed.controllers[0])));

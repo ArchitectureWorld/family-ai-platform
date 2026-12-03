@@ -80,7 +80,7 @@ function lifecycleFixture(
   writeFileSync(join(jarvisHome, "config.yaml"), "fixture: true\n", {
     mode: 0o600
   });
-  for (const profile of ["zzh", "nsy", "zzg"]) {
+  for (const profile of ["profile_a", "profile_b", "profile_c"]) {
     mkdirSync(join(personalProfiles, profile), { mode: 0o700 });
   }
   executable(join(localBin, "hermes"), "#!/usr/bin/env bash\nexit 0\n");
@@ -94,7 +94,7 @@ function lifecycleFixture(
 
   executable(
     join(binDirectory, "hostname"),
-    "#!/usr/bin/env bash\nprintf '%s\\n' \"${FAKE_HOST:-Admin-YR}\"\n"
+    "#!/usr/bin/env bash\nprintf '%s\\n' \"${FAKE_HOST:-gateway-host}\"\n"
   );
   executable(
     join(binDirectory, "id"),
@@ -257,13 +257,13 @@ describe("isolated Member Web Preview scripts", () => {
     expect(existsSync(join(root, relativePath))).toBe(true);
   });
 
-  it("creates a protected one-time production admin activation record without a time limit", () => {
+  it.each([17,18])("creates a protected one-time production admin activation record on V%s without a time limit", schemaVersion => {
     const directory = temporaryDirectory();
     const entryPath = join(directory, "admin-entry.json");
     const activationPath = join(directory, "admin-activation.json");
     const databasePath = join(directory, "gateway.sqlite");
     const db = openGatewayDatabase(databasePath, {
-      intent: "test-create-or-existing", simulate: "migrate-create-or-existing"
+      intent: "test-create-or-existing", simulate: "migrate-create-or-existing", migrationLimit:schemaVersion
     });
     const onboarding = new FamilyDomainRepository(db).initializeFamily({
       familyName: "正式脚本测试家庭",
@@ -300,6 +300,19 @@ describe("isolated Member Web Preview scripts", () => {
     expect(record.failedAttempts).toBe(0);
     expect(record.codeHash).not.toContain(token);
     expect(record).not.toHaveProperty("expiresAt");
+    // Version compatibility must not weaken token or live Session authorization.
+    rmSync(activationPath);
+    const validEntry=readFileSync(entryPath,"utf8");
+    writeFileSync(entryPath,JSON.stringify({...JSON.parse(validEntry),token:"A".repeat(43)}),{mode:0o600});
+    const deniedToken=spawnSync(process.execPath,[join(root,"scripts/admin-production-activate.mjs"),"--database",databasePath,"--entry",entryPath,"--output",activationPath],{encoding:"utf8"});
+    expect(deniedToken.status).toBe(1);
+    expect(existsSync(activationPath)).toBe(false);
+    writeFileSync(entryPath,validEntry,{mode:0o600});
+    const persisted=openGatewayDatabase(databasePath,{intent:"test-create-or-existing",simulate:"migrate-create-or-existing",migrationLimit:schemaVersion});
+    try{persisted.prepare("UPDATE entry_sessions SET status='revoked' WHERE entry_session_ref=?").run(rootEntry.entrySessionRef);}finally{persisted.close();}
+    const deniedSession=spawnSync(process.execPath,[join(root,"scripts/admin-production-activate.mjs"),"--database",databasePath,"--entry",entryPath,"--output",activationPath],{encoding:"utf8"});
+    expect(deniedSession.status).toBe(1);
+    expect(existsSync(activationPath)).toBe(false);
   });
 
   it.each([".gitignore", ".dockerignore"])(
@@ -572,7 +585,7 @@ describe("isolated Member Web Preview scripts", () => {
       "FAMILY_AI_ATTACHMENT_QUOTA_BYTES"
     ]);
     expect(gatewayEnvironment).toContain("FAMILY_AI_PROVIDER_MODE=real");
-    expect(gatewayEnvironment).toContain("FAMILY_AI_HERMES_PROFILES=nsy,zzg,zzh");
+    expect(gatewayEnvironment).toContain("FAMILY_AI_HERMES_PROFILES=profile_b,profile_c,profile_a");
     expect(gatewayEnvironment).toContain("FAMILY_AI_HERMES_PRIVATE_INPUT_MODE=disabled");
     expect(gatewayEnvironment).toContain(
       `FAMILY_AI_ATTACHMENT_ROOT=${join(runtime, "attachments")}`
@@ -937,7 +950,7 @@ describe("isolated Member Web Preview scripts", () => {
     const { createAdminPreviewHandoff } = await import(
       `${new URL("../../../scripts/member-preview-admin.mjs", import.meta.url).href}?admin-handoff=${Date.now()}`
     );
-    const lanOrigin = "https://192.168.110.84:9443";
+    const lanOrigin = "https://10.80.110.84:9443";
 
     const newRuntime = temporaryDirectory();
     const newConfig = join(newRuntime, "config");
@@ -985,14 +998,14 @@ describe("isolated Member Web Preview scripts", () => {
     );
 
     for (const origin of [
-      "http://192.168.110.84:9443",
+      "http://10.80.110.84:9443",
       "https://127.0.0.1:9443",
       "https://8.8.8.8:9443",
-      "https://192.168.110.84:443",
-      "https://user@192.168.110.84:9443",
-      "https://192.168.110.84:9443/path",
-      "https://192.168.110.84:9443/?query=1",
-      "https://192.168.110.84:9443/#fragment"
+      "https://10.80.110.84:443",
+      "https://user@10.80.110.84:9443",
+      "https://10.80.110.84:9443/path",
+      "https://10.80.110.84:9443/?query=1",
+      "https://10.80.110.84:9443/#fragment"
     ]) {
       await expect(createAdminPreviewHandoff({
         origin,

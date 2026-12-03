@@ -88,7 +88,7 @@ describe("attachment metadata migration", () => {
     db = openGatewayDatabase(databasePath, { intent: "test-create-or-existing", simulate: "migrate-create-or-existing" });
     expect(
       db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()
-    ).toEqual({ version: 15 });
+    ).toEqual({ version: 23 });
     expect(
       db.prepare(
         `SELECT message_ref, thread_sequence, content_text

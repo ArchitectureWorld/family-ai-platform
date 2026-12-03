@@ -101,19 +101,19 @@ async function runEngine(args) {
         if (existsSync(destinationPath)) throw new Error("DESTINATION_EXISTS");
         renameSync(sourcePath, destinationPath);
       },
-      validateImmutableV15: options.has("candidate-invalid")
+      validateImmutableV21: options.has("candidate-invalid")
         ? (input) => {
             if (input.databasePath.includes("/.gateway.sqlite.wal-recovery/work/candidate/")) {
               throw new Error("CANDIDATE_INVALID");
             }
-            securityModule.validateImmutableGatewayV15Database(input);
+            securityModule.validateImmutableGatewayRecoveryDatabase(input);
           }
         : options.has("public-invalid")
           ? (input) => {
               if (input.databasePath === databasePath) throw new Error("CANDIDATE_INVALID");
-              securityModule.validateImmutableGatewayV15Database(input);
+              securityModule.validateImmutableGatewayRecoveryDatabase(input);
             }
-          : securityModule.validateImmutableGatewayV15Database,
+          : securityModule.validateImmutableGatewayRecoveryDatabase,
           fault: killFault === null && diskFault === null && !options.has("snapshot-failure")
             && !options.has("candidate-failure-before-open")
             && !options.has("public-invalid")

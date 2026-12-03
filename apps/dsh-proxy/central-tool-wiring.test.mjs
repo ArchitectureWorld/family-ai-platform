@@ -1,0 +1,6 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';
+import {centralNativePatch} from './central-native-patch.mjs';
+const instance={familyRef:'family:synthetic',personRef:'person:synthetic',serviceRef:'service:canvas',product:'canvas',agentRef:'agent:dsh-fixture',instanceRef:'instance:fixture',nativePort:32581,proxyPort:32591};
+const base={instance,nativePluginFile:'/srv/native-plugin.mjs',admissionSocket:'/srv/admission.sock'};
+test('workspace tool patch is explicit and bounded while default stays one step text only',()=>{assert.doesNotMatch(centralNativePatch(base),/maxSteps|family-workspace-tools/);const patch=centralNativePatch({...base,workspaceRead:{authoritySocket:'/srv/gateway.sock',pluginFile:'/srv/native-workspace-tools.mjs',workspace:'/srv/member/workspace',maxSteps:3}});assert.match(patch,/maxSteps: 3/);assert.match(patch,/family-workspace-tools/);assert.match(patch,/workspace: "\/srv\/member\/workspace"/);});
+test('workspace opt-in rejects relative roots, unknown fields and unbounded turns',()=>{for(const override of [{workspace:'relative'},{maxSteps:9},{maxSteps:1},{shell:true}])assert.throws(()=>centralNativePatch({...base,workspaceRead:{authoritySocket:'/srv/gateway.sock',pluginFile:'/srv/native-workspace-tools.mjs',workspace:'/srv/workspace',maxSteps:3,...override}}));});

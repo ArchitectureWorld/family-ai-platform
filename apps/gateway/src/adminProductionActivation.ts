@@ -1,3 +1,8 @@
+import {readPrivateResetMarker} from "./adminPasswordResetBoundary.js";
+import {registerAdminPasswordResetRoutes} from "./adminPasswordResetRoutes.js";
+import {registerAdminPasswordRecoveryRoutes} from "./adminPasswordRecoveryRoutes.js";
+import {adminPasswordRecoveryPath} from "./adminPasswordRecovery.js";
+import { registerAdminPasswordRoutes } from "./adminPasswordRoutes.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, lstat, open, rename, rm, writeFile } from "node:fs/promises";
@@ -238,7 +243,9 @@ export async function createProductionAdminActivation(input: {
   activationPath: string;
   now?: () => Date;
   randomBytesImpl?: (size: number) => Buffer;
+  ttlSeconds?: number;
 }): Promise<ProductionAdminActivation> {
+  if (input.ttlSeconds !== undefined && (!Number.isInteger(input.ttlSeconds) || input.ttlSeconds < 1 || input.ttlSeconds > 300)) throw protectedError();
   parseAdminEntry(parseJson(await readProtectedBytes(input.adminEntryPath)));
   const now = input.now ?? (() => new Date());
   const createdAt = now();
@@ -252,11 +259,11 @@ export async function createProductionAdminActivation(input: {
     await atomicWrite(
       input.activationPath,
       `${JSON.stringify({
-        version: 2,
+        version: input.ttlSeconds === undefined ? 2 : 1,
         createdAt: createdAt.toISOString(),
         salt: salt.toString("base64url"),
         codeHash: hashCode(salt, code).toString("hex"),
-        failedAttempts: 0
+        ...(input.ttlSeconds === undefined ? { failedAttempts: 0 } : { expiresAt: new Date(createdAt.getTime() + input.ttlSeconds * 1000).toISOString() })
       })}\n`
     );
     written = true;
@@ -266,8 +273,11 @@ export async function createProductionAdminActivation(input: {
   }
 }
 
-function sameOrigin(request: FastifyRequest, origin: string): boolean {
-  return request.headers.origin === origin && request.headers["sec-fetch-site"] === "same-origin";
+function sameOrigin(request: FastifyRequest, origin: string, additionalOrigin?: string): boolean {
+  if (request.headers["sec-fetch-site"] !== "same-origin") return false;
+  if (request.headers.origin === origin) return true;
+  return additionalOrigin !== undefined && request.headers.origin === additionalOrigin &&
+    request.headers.host === new URL(additionalOrigin).host;
 }
 
 async function consumeActivation(path: string): Promise<void> {
@@ -300,6 +310,7 @@ export function registerAdminProductionActivation(
     adminEntryPath?: string;
     activationPath?: string;
     adminWebOrigin?: string;
+    additionalAdminWebOrigin?: string;
     entryAuthenticator: EntrySessionAuthenticator;
     familyRepository: FamilyDomainRepository;
     now?: () => Date;
@@ -315,6 +326,28 @@ export function registerAdminProductionActivation(
     return;
   }
   const now = input.now ?? (() => new Date());
+  const operator = async () => {
+      const entry = parseAdminEntry(parseJson(await readProtectedBytes(input.adminEntryPath!)));
+      const auth = input.entryAuthenticator.authenticate(entry.entrySessionRef, entry.token);
+      if (auth.status !== "authenticated" || auth.context.audience !== "family_admin" ||
+        auth.context.person.personRef !== entry.personRef || auth.context.family.familyRef !== entry.familyRef ||
+        auth.context.device.deviceRef !== entry.deviceRef || auth.context.entryBindingRef !== entry.entryBindingRef ||
+        entry.origin !== input.adminWebOrigin) throw invalidActivation();
+      return entry;
+  };
+  if(input.mode === "production") registerAdminPasswordRecoveryRoutes(app,{path:adminPasswordRecoveryPath(input.activationPath),origin:input.adminWebOrigin,additionalOrigin:input.additionalAdminWebOrigin,operator,repository:input.familyRepository,now});
+  if(input.mode === "production") {
+    const activationPath=input.activationPath;
+    registerAdminPasswordResetRoutes(app,{
+      activationPath, origin:input.adminWebOrigin, operator, repository:input.familyRepository, now,
+      readIngressMarker:()=>readPrivateResetMarker(activationPath)
+    });
+  }
+  registerAdminPasswordRoutes(app, {
+    entryAuthenticator: input.entryAuthenticator, familyRepository: input.familyRepository,
+    origin: input.adminWebOrigin, additionalOrigin: input.additionalAdminWebOrigin, now,
+    operator
+  });
   app.addHook("onSend", async (request, reply, payload) => {
     if (
       request.method !== "GET" ||
@@ -335,7 +368,7 @@ export function registerAdminProductionActivation(
     return payload;
   });
   app.post("/api/v1/admin/activate", async (request, reply) => {
-    if (!sameOrigin(request, input.adminWebOrigin!)) throw invalidActivation();
+    if (!sameOrigin(request, input.adminWebOrigin!, input.additionalAdminWebOrigin)) throw invalidActivation();
     const body = request.body;
     if (
       body === null ||
@@ -424,7 +457,7 @@ export function registerAdminProductionActivation(
     }
   });
   app.post("/api/v1/admin/logout", async (request, reply) => {
-    if (!sameOrigin(request, input.adminWebOrigin!)) throw invalidActivation();
+    if (!sameOrigin(request, input.adminWebOrigin!, input.additionalAdminWebOrigin)) throw invalidActivation();
     if (webAuthenticationSource(request) !== "entry_cookie") throw invalidActivation();
     const authenticated = requireEntryRequestWithSession(
       request, input.entryAuthenticator, "family_admin"

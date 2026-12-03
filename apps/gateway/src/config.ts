@@ -1,3 +1,7 @@
+import {loadDshCentralRuntimeConfiguration,type DshCentralRuntimeConfiguration} from './dshCentralModels.js';
+import {loadDshGatewayDirectory,validateDshGatewayDirectory,type DshGatewayDirectoryEntry} from './dshGatewayStartup.js';
+import { loadGatewayExecutionMode, loadGatewayListenerConfig } from "./gatewayExecutionMode.js";
+import type { ProviderCostsConfig } from "./providerCosts.js";
 import { familyRefSchema } from "@family-ai/contracts";
 import type { SpeakerMonitorConfig } from "./speakerMonitor.js";
 import {
@@ -10,6 +14,7 @@ import {
 import { isAbsolute, parse, resolve, sep } from "node:path";
 import {
   BrokerProviderAdapter,
+  writeBrokerDiagnostic,
   CodexCliProviderAdapter,
   FakeProviderAdapter,
   HermesCliProviderAdapter,
@@ -40,6 +45,7 @@ export interface RealGatewayProviderRuntimeConfig {
 }
 
 export interface BrokerGatewayProviderRuntimeConfig {
+  dshAgents?: readonly DshGatewayDirectoryEntry[];
   mode: "broker";
   socketPath: string;
 }
@@ -50,13 +56,16 @@ export type GatewayProviderRuntimeConfig =
   | RealGatewayProviderRuntimeConfig;
 
 export interface GatewayProviderRuntime {
+  dshAgents?: readonly DshGatewayDirectoryEntry[];
   router: ProviderAdapterRouter;
   agents: readonly ConfiguredAgentRuntime[];
   authoritative: boolean;
 }
 
 export interface GatewayConfig {
+ dshCentralModels?:DshCentralRuntimeConfiguration;
   speakerMonitor?: SpeakerMonitorConfig;
+  providerCosts?: ProviderCostsConfig;
   host: string;
   port: number;
   databasePath: string;
@@ -71,6 +80,7 @@ export interface GatewayConfig {
   productionAdminEntryPath?: string;
   productionAdminActivationPath?: string;
   adminWebOrigin?: string;
+  additionalAdminWebOrigin?: string;
   canvasBaseUrl?: string;
   canvasAllowContainerService?: boolean;
 }
@@ -240,11 +250,13 @@ function hermesPrivateInputMode(
 
 function providerRuntimeConfig(env: NodeJS.ProcessEnv): GatewayProviderRuntimeConfig {
   const mode = env.FAMILY_AI_PROVIDER_MODE ?? "fake";
+  if(mode!=="broker" && env.FAMILY_AI_DSH_DIRECTORY_FILE!==undefined)throw Error("DSH_GATEWAY_CONFIGURATION_INVALID");
   if (mode === "fake") return { mode };
   if (mode === "broker") {
     const runtime: BrokerGatewayProviderRuntimeConfig = {
       mode,
-      socketPath: existingUnixSocket(env.FAMILY_AI_AGENT_BROKER_SOCKET)
+      socketPath: existingUnixSocket(env.FAMILY_AI_AGENT_BROKER_SOCKET),
+      dshAgents: loadDshGatewayDirectory(env.FAMILY_AI_DSH_DIRECTORY_FILE)
     };
     Object.defineProperty(runtime, "toJSON", {
       value: () => ({ mode: "broker" }),
@@ -291,8 +303,8 @@ function controlledEnvironment(
 }
 
 const PERSONAL_AGENT_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  zzh: "于途",
-  nsy: "乔晶晶"
+  profile_a: "助理甲",
+  profile_b: "助理乙"
 };
 
 function personalAgentDisplayName(profileName: string): string {
@@ -315,26 +327,28 @@ export function buildProviderRuntime(
   }
 
   if (config.mode === "broker") {
-    const catalog = [
+    const dshAgents=validateDshGatewayDirectory(config.dshAgents??[]);
+    const catalog: ConfiguredAgentRuntime[] = [
       {
         agentRef: "agent:hermes-jarvis",
         providerProfileRef: "provider-profile:broker-jarvis",
         providerKind: "hermes" as const,
-        displayName: "朱宁"
+        displayName: "家庭管家"
       },
       {
         agentRef: "agent:hermes-zzh",
         providerProfileRef: "provider-profile:broker-zzh",
         providerKind: "hermes" as const,
-        displayName: "于途"
+        displayName: "助理甲"
       },
       {
         agentRef: "agent:hermes-nsy",
         providerProfileRef: "provider-profile:broker-nsy",
         providerKind: "hermes" as const,
-        displayName: "乔晶晶"
+        displayName: "助理乙"
       }
-    ] satisfies readonly ConfiguredAgentRuntime[];
+    ];
+    catalog.push(...dshAgents.map(entry=>({agentRef:entry.agentRef,providerProfileRef:entry.providerProfileRef,displayName:entry.displayName,providerKind:"dsh" as const})));
     return {
       router: new ProviderAdapterRouter(
         catalog.map((agent) => [
@@ -342,11 +356,14 @@ export function buildProviderRuntime(
           new BrokerProviderAdapter({
             socketPath: config.socketPath,
             targetAgentRef: agent.agentRef,
-            providerProfileRef: agent.providerProfileRef
+            providerProfileRef: agent.providerProfileRef,
+            ...(agent.providerKind==="dsh"?{runtime:"dsh-local" as const}:{}),
+            logger: writeBrokerDiagnostic
           })
         ] as const)
       ),
       agents: catalog,
+      dshAgents,
       authoritative: true
     };
   }
@@ -370,7 +387,7 @@ export function buildProviderRuntime(
     agentRef: "agent:hermes-jarvis",
     providerProfileRef: jarvisProviderRef,
     providerKind: "hermes",
-    displayName: "朱宁"
+    displayName: "家庭管家"
   });
 
   for (const profileName of config.hermes.profiles) {
@@ -421,6 +438,9 @@ export function buildProviderRuntime(
 }
 
 export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
+  if (loadGatewayExecutionMode(env).maintenance === "validation") {
+    throw new Error("GATEWAY_MAINTENANCE_REQUIRES_ISOLATED_ENTRY");
+  }
   const mode = (env.GATEWAY_MODE ?? "development") as GatewayMode;
   if (!("test development production".split(" ") as GatewayMode[]).includes(mode)) {
     throw new Error("GATEWAY_MODE must be test, development, or production");
@@ -432,14 +452,8 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
     );
   }
 
-  const host = env.GATEWAY_HOST ?? "127.0.0.1";
+  const { host, port } = loadGatewayListenerConfig(env);
   const containerized = env.GATEWAY_CONTAINERIZED === "true";
-  if (host !== "127.0.0.1" && !(containerized && host === "0.0.0.0")) {
-    throw new Error("Gateway must bind to loopback unless running in the approved container profile");
-  }
-
-  const port = positiveInteger(env.GATEWAY_PORT, 8790, "GATEWAY_PORT");
-  if (port > 65535) throw new Error("GATEWAY_PORT must be at most 65535");
 
   const deviceToken = env.GATEWAY_DEVICE_TOKEN;
   if (!deviceToken || deviceToken.length < 24) {
@@ -477,6 +491,10 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
   const adminWebFlag = booleanFlag(env.GATEWAY_ADMIN_WEB_ENABLED, "GATEWAY_ADMIN_WEB_ENABLED");
   const adminWebEnabled = adminWebFlag ?? mode === "development";
   const adminWebOrigin = adminOrigin(env.GATEWAY_ADMIN_WEB_ORIGIN);
+  const additionalAdminWebOrigin = adminOrigin(env.GATEWAY_ADMIN_WEB_ADDITIONAL_ORIGIN);
+  if (additionalAdminWebOrigin !== undefined && (adminWebOrigin === undefined || !adminWebEnabled)) {
+    throw new Error("Additional admin origin requires an enabled primary admin origin");
+  }
   const productionAdminEntryPath = protectedPath(
     env.GATEWAY_PRODUCTION_ADMIN_ENTRY_PATH,
     "GATEWAY_PRODUCTION_ADMIN_ENTRY_PATH"
@@ -518,7 +536,22 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
     speakerMonitor = { filePath: speakerFile, familyRef: speakerFamily! };
   }
 
+  const costsFile = env.FAMILY_AI_PROVIDER_COSTS_FILE;
+  const costsFamily = env.FAMILY_AI_PROVIDER_COSTS_FAMILY_REF;
+  let providerCosts: ProviderCostsConfig | undefined;
+  if (costsFile !== undefined || costsFamily !== undefined) {
+    if (!costsFile || !isAbsolute(costsFile) || resolve(costsFile) !== costsFile ||
+        costsFile === parse(costsFile).root || costsFile.split(sep).includes(".git") ||
+        !familyRefSchema.safeParse(costsFamily).success) {
+      throw new Error("Provider costs configuration is invalid");
+    }
+    providerCosts = { filePath: costsFile, familyRef: costsFamily! };
+  }
+
+  const dshCentralModels = env.FAMILY_DSH_CENTRAL_CONFIG ? loadDshCentralRuntimeConfiguration(env.FAMILY_DSH_CENTRAL_CONFIG) : undefined;
   const config = {
+    ...(dshCentralModels === undefined ? {} : { dshCentralModels }),
+    ...(providerCosts === undefined ? {} : { providerCosts }),
     ...(speakerMonitor === undefined ? {} : { speakerMonitor }),
     host,
     port,
@@ -535,6 +568,7 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
           productionAdminActivationPath: productionAdminActivationPath!
         }),
     ...(adminWebOrigin === undefined ? {} : { adminWebOrigin }),
+    ...(additionalAdminWebOrigin === undefined ? {} : { additionalAdminWebOrigin }),
     ...(configuredCanvasBaseUrl === undefined
       ? {}
       : {

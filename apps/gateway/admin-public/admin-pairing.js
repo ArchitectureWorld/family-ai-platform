@@ -39,13 +39,15 @@ export function memberHandoffUrl(origin, pairing) {
   } catch {
     throw new Error("ADMIN_PAIRING_ORIGIN_INVALID");
   }
+  const trustedPrivateAdmin = parsed.origin === "https://10.80.1.3:18444";
+  const trustedUnifiedLan = parsed.origin === "https://10.80.110.84:18444";
   const trustedLanPreview = parsed.port === "9443" &&
     isPrivateIpv4(parsed.hostname);
   const trustedTailnetEntry = parsed.port === "8793" &&
     TAILSCALE_HOSTNAME.test(parsed.hostname);
   if (
     parsed.protocol !== "https:" ||
-    (!trustedLanPreview && !trustedTailnetEntry) ||
+    (!trustedPrivateAdmin && !trustedUnifiedLan && !trustedLanPreview && !trustedTailnetEntry) ||
     parsed.username !== "" ||
     parsed.password !== "" ||
     parsed.pathname !== "/" ||
@@ -59,7 +61,9 @@ export function memberHandoffUrl(origin, pairing) {
     pairingRef: validated.pairingRef,
     code: validated.code
   });
-  return `${parsed.origin}/member/#${fragment.toString()}`;
+  const destination = trustedPrivateAdmin ? "https://yr-ai.iepose.cn" : parsed.origin;
+  const path = trustedPrivateAdmin || trustedUnifiedLan ? "/" : "/member/";
+  return `${destination}${path}#${fragment.toString()}`;
 }
 
 export function pairingCountdown(expiresAt, now = Date.now()) {

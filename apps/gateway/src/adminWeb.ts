@@ -18,7 +18,7 @@ const contentSecurityPolicy = [
   "form-action 'self'"
 ].join("; ");
 
-function protectedAsset(reply: FastifyReply): FastifyReply {
+export function protectedAsset(reply: FastifyReply): FastifyReply {
   return reply
     .header("Cache-Control", "no-store")
     .header("Content-Security-Policy", contentSecurityPolicy)
@@ -56,6 +56,10 @@ export function registerAdminWeb(
 
   app.get("/admin", async (_request, reply) => reply.redirect("/admin/"));
   registerTextAsset(app, "/admin/", "index.html", "text/html; charset=utf-8");
+  if(mode === "production") {
+    registerTextAsset(app,"/admin/recover/","admin-recovery.html","text/html; charset=utf-8");
+    registerTextAsset(app,"/admin/assets/admin-recovery.js","admin-recovery.js","text/javascript; charset=utf-8");
+  }
   registerTextAsset(
     app,
     "/admin/assets/admin.css",
@@ -68,6 +72,7 @@ export function registerAdminWeb(
     "admin.js",
     "text/javascript; charset=utf-8"
   );
+  registerTextAsset(app, "/admin/assets/admin-login.js", "admin-login.js", "text/javascript; charset=utf-8");
   registerTextAsset(
     app,
     "/admin/assets/admin-entry.js",
@@ -92,6 +97,8 @@ export function registerAdminWeb(
     "admin-agents.js",
     "text/javascript; charset=utf-8"
   );
+  registerTextAsset(app, "/admin/assets/admin-dsh-models.js", "admin-dsh-models.js", "text/javascript; charset=utf-8");
+  registerTextAsset(app, "/admin/assets/admin-provider-costs.js", "admin-provider-costs.js", "text/javascript; charset=utf-8");
   registerTextAsset(app, "/admin/assets/admin-speakers.js", "admin-speakers.js", "text/javascript; charset=utf-8");
   registerTextAsset(
     app,

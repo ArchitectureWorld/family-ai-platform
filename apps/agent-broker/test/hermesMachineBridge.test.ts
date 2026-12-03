@@ -136,7 +136,7 @@ describe("Hermes machine bridge", () => {
       new URL("../runtime/hermes_machine_bridge.py", import.meta.url)
     );
     const home = join(root, "personal-home");
-    await mkdir(join(home, "profiles", "zzh"), { recursive: true });
+    await mkdir(join(home, "profiles", "profile_a"), { recursive: true });
     await copyIsolatedBridge(sourceBridge, bridge);
     await writeFile(
       join(root, "cli.py"),
@@ -163,9 +163,10 @@ def main(**kwargs):
 
     const result = await runBridge(bridge, home, {
       protocolVersion: 1,
-      profile: "zzh",
+      profile: "profile_a",
       query,
-      resume
+      resume,
+      traceId:"trace:"+"a".repeat(32)
     });
     const capture = JSON.parse(
       await readFile(join(root, "capture.json"), "utf8")
@@ -178,9 +179,13 @@ def main(**kwargs):
 
     expect(result).toMatchObject({ exitCode: 0, stdout: "safe bridge reply\n" });
     expect(result.stderr).toContain("session_id: resumed-safe-session");
+    const phases=result.stderr.split('\n').filter(line=>line.startsWith('broker_phase:')).map(line=>JSON.parse(line.slice('broker_phase:'.length)));
+    expect(phases.map(p=>p.phase)).toEqual(['frame_validated','profile_scoped','cli_import_started','cli_import_ready','cli_started','cli_completed']);
+    for(const phase of phases){expect(Object.keys(phase).sort()).toEqual(['elapsedMs','phase','traceId']);expect(phase.traceId).toBe('trace:'+'a'.repeat(32));expect(phase.elapsedMs).toBeGreaterThanOrEqual(0);}
+    expect(JSON.stringify(phases)).not.toMatch(/resumed-safe-session|touch|personal-home|query/);
     expect(capture.kwargs).toEqual({ query, resume, quiet: true, toolsets: ["hermes-cli"] });
     expect(capture.argv).toEqual([bridge]);
-    expect(capture.hermesHome).toBe(join(home, "profiles", "zzh"));
+    expect(capture.hermesHome).toBe(join(home, "profiles", "profile_a"));
     expect(capture.sessionSource).toBe("tool");
     expect(capture.argv.join(" ")).not.toMatch(/exit|model|touch|resumed-safe-session|personal-home/);
   });
@@ -234,9 +239,9 @@ def main(**kwargs):
   });
 
   it.each([
-    ["separate Homes", "home-a", "zzh", "home-b", "zzh"],
-    ["sibling profiles", "personal-home", "zzh", "personal-home", "nsy"],
-    ["default and named profiles", "shared-home", "default", "shared-home", "zzh"]
+    ["separate Homes", "home-a", "profile_a", "home-b", "profile_a"],
+    ["sibling profiles", "personal-home", "profile_a", "personal-home", "profile_b"],
+    ["default and named profiles", "shared-home", "default", "shared-home", "profile_a"]
   ])("isolates direct configuration and same-name sessions across %s", async (
     _label, firstHomeName, firstProfile, secondHomeName, secondProfile
   ) => {
@@ -308,7 +313,7 @@ def main(**kwargs):
     temporaryDirectories.push(root);
     const bridge = join(root, "hermes_machine_bridge.py");
     const home = join(root, "personal-home");
-    await mkdir(join(home, "profiles", "zzh"), { recursive: true });
+    await mkdir(join(home, "profiles", "profile_a"), { recursive: true });
     await writeFile(join(home, "config.yaml"),
       "direct_openai_compat: true\nmodel:\n  default: other-model\n  base_url: https://other.invalid/v1\n  api_key: test-only-other\n",
       { mode: 0o600 });
@@ -320,7 +325,7 @@ def main(**kwargs):
     print("session_id: profile-local-session", file=sys.stderr)
 `, "utf8");
     const result = await runBridge(bridge, home, {
-      protocolVersion: 1, profile: "zzh", query: "use this profile"
+      protocolVersion: 1, profile: "profile_a", query: "use this profile"
     });
     expect(result).toEqual({ exitCode: 0, stdout: "profile-local cli reply\n", stderr: "session_id: profile-local-session\n" });
     await expect(access(join(root, "direct-requests.json"))).rejects.toThrow();
@@ -371,4 +376,19 @@ def main(**kwargs):
     expect(result.stderr).not.toContain("SENTINEL_SECRET");
     await expect(access(join(root, "unexpected-import"))).rejects.toThrow();
   });
+  it("resumes the entire bounded direct history and rejects tools and missing sessions before provider access",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"direct-complete-history-"));temporaryDirectories.push(root);
+    const home=join(root,"home");await mkdir(join(home,"broker-sessions"),{recursive:true,mode:0o700});
+    await writeFile(join(home,"config.yaml"),"direct_openai_compat: true\nmodel:\n  default: test-model\n  base_url: https://test.invalid/v1\n  api_key: isolated-test-key\n",{mode:0o600});
+    const entry=join(root,"entry.py");await copyIsolatedBridge(fileURLToPath(new URL("../runtime/hermes_machine_bridge.py",import.meta.url)),entry,true);
+    const history=Array.from({length:24},(_,index)=>({role:index%2?"assistant":"user",content:"complete-history-"+index}));
+    const path=join(home,"broker-sessions","complete-session.json");await writeFile(path,JSON.stringify(history),{mode:0o600});
+    const result=await runBridge(entry,home,{protocolVersion:1,profile:"default",resume:"complete-session",query:"next turn"});expect(result.exitCode).toBe(0);
+    const requests=JSON.parse(await readFile(join(root,"direct-requests.json"),"utf8"));expect(requests[0].messages).toEqual([...history,{role:"user",content:"next turn"}]);
+    await writeFile(path,JSON.stringify([{role:"tool",content:"private tool state"}]),{mode:0o600});
+    expect((await runBridge(entry,home,{protocolVersion:1,profile:"default",resume:"complete-session",query:"next"})).exitCode).toBe(1);
+    expect((await runBridge(entry,home,{protocolVersion:1,profile:"default",resume:"missing-session",query:"next"})).exitCode).toBe(1);
+    expect(JSON.parse(await readFile(join(root,"direct-requests.json"),"utf8"))).toHaveLength(1);
+  });
+
 });

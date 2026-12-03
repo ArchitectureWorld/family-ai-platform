@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -217,10 +217,9 @@ export class AttachmentStorage {
     expectedSha256: string;
   }): Promise<AssembledAttachment> {
     const attachmentHash = safeAttachmentHash(input.attachmentRef);
-    const temporaryKey = `tmp/${attachmentHash}.assembling`;
+    const temporaryKey = `tmp/${attachmentHash}.${randomUUID()}.assembling`;
     const temporaryPath = this.resolveStorageKey(temporaryKey);
     this.ensureStorageParent(temporaryPath);
-    if (existsSync(temporaryPath)) unlinkSync(temporaryPath);
     let descriptor: number | null = null;
     let sizeBytes = 0;
     const hash = createHash("sha256");

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type {
+  PersonalChat,
   AttachmentPublicMetadata,
   ChatWorkConversion,
   DailyEpisode,
@@ -445,6 +446,121 @@ export class ChatWorkDomainRepository {
 
   requireActiveAgent(personRef: string, agentRef: string): void {
     this.agentManagement.requireActiveMount(personRef, agentRef);
+  }
+
+  createPersonalChat(input: {personRef: string; agentRef: string; commandKey: string; title: string}): PersonalChat {
+    // Current mount authorization precedes receipt lookup, including retries.
+    this.requireActiveAgent(input.personRef, input.agentRef);
+    const title = normalizedRequired(input.title, "title");
+    const payloadHash = integrationPayloadHash({protocolVersion: 1, agentRef: input.agentRef, scope: "personal", title});
+    return this.db.transaction(() => {
+      const receipt = this.db.prepare(`SELECT payload_hash, chat_ref FROM personal_chat_create_receipts
+        WHERE person_ref=? AND agent_ref=? AND entry_audience='personal' AND operation='create-personal-chat' AND command_key=?`)
+        .get(input.personRef,input.agentRef,input.commandKey) as {payload_hash:string;chat_ref:string}|undefined;
+      if (receipt) {
+        if (receipt.payload_hash !== payloadHash) throw new GatewayDomainError("IDEMPOTENCY_CONFLICT",409,"conflict",false,"命令内容已改变。");
+        return this.getPersonalChat(input.personRef,input.agentRef,receipt.chat_ref);
+      }
+      const chatRef=`chat:${randomUUID()}`, threadRef=`thread:${randomUUID()}`, now=this.now().toISOString();
+      this.db.prepare(`INSERT INTO interaction_threads(thread_ref,person_ref,family_ref,agent_ref,entry_audience,thread_kind,last_sequence,created_at,last_active_at)
+        VALUES(?,?,NULL,?,'personal','personal_chat',0,?,?)`).run(threadRef,input.personRef,input.agentRef,now,now);
+      this.db.prepare(`INSERT INTO personal_chat_conversations(chat_ref,thread_ref,person_ref,agent_ref,entry_audience,thread_kind,title,created_at)
+        VALUES(?,?,?,?,'personal','personal_chat',?,?)`).run(chatRef,threadRef,input.personRef,input.agentRef,title,now);
+      this.db.prepare(`INSERT INTO personal_chat_create_receipts(person_ref,agent_ref,entry_audience,operation,command_key,payload_hash,chat_ref,created_at)
+        VALUES(?,?,'personal','create-personal-chat',?,?,?,?)`).run(input.personRef,input.agentRef,input.commandKey,payloadHash,chatRef,now);
+      return this.getPersonalChat(input.personRef,input.agentRef,chatRef);
+    })();
+  }
+
+  getPersonalChat(personRef:string,agentRef:string|undefined,chatRef:string): PersonalChat {
+    const includeAgentMetadata=agentRef===undefined;
+    if(agentRef===undefined){
+      const owned=this.db.prepare("SELECT agent_ref FROM personal_chat_conversations WHERE chat_ref=? AND person_ref=? AND entry_audience='personal' AND thread_kind='personal_chat'").get(chatRef,personRef) as {agent_ref:string}|undefined;
+      if(!owned)throw threadNotFound();agentRef=owned.agent_ref;
+    }
+    const mount=this.agentManagement.requireActiveMount(personRef,agentRef);
+    const row=this.db.prepare(`SELECT c.chat_ref,c.thread_ref,c.agent_ref,c.title,c.created_at,t.last_active_at,t.last_sequence
+      FROM personal_chat_conversations c JOIN interaction_threads t ON t.thread_ref=c.thread_ref
+      AND t.person_ref=c.person_ref AND t.agent_ref=c.agent_ref AND t.entry_audience=c.entry_audience AND t.thread_kind=c.thread_kind
+      WHERE c.chat_ref=? AND c.person_ref=? AND c.agent_ref=? AND c.entry_audience='personal' AND c.thread_kind='personal_chat' AND t.family_ref IS NULL`)
+      .get(chatRef,personRef,agentRef) as Record<string,unknown>|undefined;
+    if(!row) throw threadNotFound();
+    // A display topic only: leave the stored title, create receipt and transcript intact.
+    // Authorization and exact native-thread ownership have already been checked above.
+    let title=String(row.title);
+    if(title==="新聊天"){
+      const messages=this.db.prepare(`SELECT content_text FROM thread_messages
+        WHERE thread_ref=? AND actor_type='person' AND actor_person_ref=?
+          AND entry_audience='personal' AND content_type='text' AND content_text<>''
+        ORDER BY thread_sequence ASC`).iterate(String(row.thread_ref),personRef);
+      for(const value of messages){
+        const topic=(value as {content_text:string}).content_text.replace(/\s+/gu," ").trim();
+        if(!topic)continue;
+        const points=Array.from(topic);title=points.slice(0,48).join("")+(points.length>48?"…":"");break;
+      }
+    }
+    return {chatRef:String(row.chat_ref),threadRef:String(row.thread_ref),agentRef:String(row.agent_ref),...(includeAgentMetadata?{agentDisplayName:mount.displayName}:{}),scope:"personal",title,createdAt:String(row.created_at),lastActiveAt:String(row.last_active_at),lastSequence:Number(row.last_sequence)};
+  }
+
+  listPersonalChats(input:{personRef:string;agentRef?:string;limit:number;beforeChatRef?:string}):{chats:PersonalChat[];nextBeforeChatRef:string|null} {
+    const refs=input.agentRef===undefined?this.agentManagement.listCatalog().flatMap(agent=>{
+      try{return [this.agentManagement.requireActiveMount(input.personRef,agent.agentRef).agentRef];}
+      catch(error){if(error instanceof GatewayDomainError&&error.category==='permission')return [];throw error;}
+    }):[input.agentRef];
+    if(input.agentRef!==undefined)this.requireActiveAgent(input.personRef,input.agentRef);
+    const cursor=input.beforeChatRef?this.getPersonalChat(input.personRef,input.agentRef,input.beforeChatRef):null;
+    const rows=this.db.prepare(`SELECT chat_ref FROM personal_chat_conversations
+      WHERE person_ref=? AND agent_ref IN (${refs.map(()=>'?').join(',')||'NULL'}) AND entry_audience='personal' AND thread_kind='personal_chat'
+      ${cursor?"AND (created_at < ? OR (created_at = ? AND chat_ref < ?))":""}
+      ORDER BY created_at DESC,chat_ref DESC LIMIT ?`).all(input.personRef,...refs,...(cursor?[cursor.createdAt,cursor.createdAt,cursor.chatRef]:[]),input.limit+1) as {chat_ref:string}[];
+    const chats=rows.slice(0,input.limit).map(row=>this.getPersonalChat(input.personRef,input.agentRef,row.chat_ref));
+    return {chats,nextBeforeChatRef:rows.length>input.limit?chats.at(-1)!.chatRef:null};
+  }
+
+  private replayWorkCommand<T extends {conversation:WorkConversation}>(input:{personRef:string;agentRef:string;sourceKind:'personal'|'home';sourceRef:string;commandKey?:string | undefined},payloadHash:string): T | null {
+    if(input.commandKey === undefined) return null;
+    if(input.commandKey.length<1 || input.commandKey.length>200) throw new GatewayDomainError('REQUEST_INVALID',400,'validation',false,'转换命令标识不正确。');
+    const receipt=this.db.prepare(`SELECT payload_hash,work_conversation_ref,result_json FROM chat_work_command_receipts WHERE person_ref=? AND agent_ref=? AND source_kind=? AND source_ref=? AND command_key=?`).get(input.personRef,input.agentRef,input.sourceKind,input.sourceRef,input.commandKey) as {payload_hash:string;work_conversation_ref:string;result_json:string}|undefined;
+    if(!receipt) return null;
+    if(!this.getWorkConversation(input.personRef,input.agentRef,receipt.work_conversation_ref)) throw threadNotFound();
+    if(receipt.payload_hash!==payloadHash) throw new GatewayDomainError('CHAT_WORK_COMMAND_CONFLICT',409,'conflict',false,'转换命令已经用于不同内容。');
+    return JSON.parse(receipt.result_json) as T;
+  }
+
+  private storeWorkCommand(input:{personRef:string;agentRef:string;sourceKind:'personal'|'home';sourceRef:string;commandKey?:string | undefined},payloadHash:string,result:{conversation:WorkConversation},now:string):void {
+    if(input.commandKey === undefined) return;
+    this.db.prepare(`INSERT INTO chat_work_command_receipts(person_ref,agent_ref,source_kind,source_ref,command_key,payload_hash,work_conversation_ref,result_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)`).run(input.personRef,input.agentRef,input.sourceKind,input.sourceRef,input.commandKey,payloadHash,result.conversation.workConversationRef,JSON.stringify(result),now);
+  }
+
+  createWorkFromPersonalChat(input:{personRef:string;agentRef:string;chatRef:string;title:string;goal:string;sourceMessageRefs:string[];decisions:string[];openQuestions:string[];commandKey?:string | undefined}) {
+    const chat=this.getPersonalChat(input.personRef,input.agentRef,input.chatRef);
+    if(!input.sourceMessageRefs.length || new Set(input.sourceMessageRefs).size!==input.sourceMessageRefs.length) throw chatSourceInvalid();
+    const title=normalizedRequired(input.title,"title"),goal=normalizedRequired(input.goal,"goal");
+    return this.db.transaction(()=>{
+      this.requireThread({personRef:input.personRef,agentRef:input.agentRef,entryAudience:"personal",threadRef:chat.threadRef});
+      const rows=this.db.prepare(`SELECT message_ref FROM thread_messages WHERE thread_ref=? AND message_ref IN (${input.sourceMessageRefs.map(()=>"?").join(",")})`).all(chat.threadRef,...input.sourceMessageRefs);
+      if(rows.length!==input.sourceMessageRefs.length) throw chatSourceInvalid();
+      const receiptScope={personRef:input.personRef,agentRef:input.agentRef,sourceKind:'personal' as const,sourceRef:chat.chatRef,commandKey:input.commandKey};
+      const payloadHash=integrationPayloadHash({title,goal,sourceMessageRefs:input.sourceMessageRefs,decisions:input.decisions,openQuestions:input.openQuestions});
+      const replay=this.replayWorkCommand<{conversation:WorkConversation;conversion:{conversionRef:string;chatRef:string;sourceMessageRefs:string[];workConversationRef:string;createdAt:string}}>(receiptScope,payloadHash);
+      if(replay) return replay;
+      const now=this.now().toISOString();
+      const conversation=this.insertWorkConversation({personRef:input.personRef,agentRef:input.agentRef,title,goal,now});
+      const conversionRef=`chat-work-conversion:${randomUUID()}`;
+      this.db.prepare(`INSERT INTO personal_chat_work_conversions(conversion_ref,person_ref,agent_ref,chat_ref,work_conversation_ref,decisions_json,open_questions_json,created_at) VALUES(?,?,?,?,?,?,?,?)`)
+        .run(conversionRef,input.personRef,input.agentRef,chat.chatRef,conversation.workConversationRef,JSON.stringify(input.decisions),JSON.stringify(input.openQuestions),now);
+      const insert=this.db.prepare(`INSERT INTO personal_chat_work_conversion_messages(conversion_ref,message_ref,source_order) VALUES(?,?,?)`);
+      input.sourceMessageRefs.forEach((ref,index)=>insert.run(conversionRef,ref,index));
+      this.db.prepare(`INSERT INTO person_event_sequences(person_ref,last_sequence,updated_at) VALUES(?,1,?) ON CONFLICT(person_ref) DO UPDATE SET last_sequence=last_sequence+1,updated_at=excluded.updated_at`).run(input.personRef,now);
+      const eventRef=`event:${randomUUID()}`;
+      this.db.prepare(`INSERT INTO domain_events(event_ref,person_ref,event_sequence,event_type,aggregate_type,aggregate_ref,thread_ref,payload_json,occurred_at,created_at)
+        VALUES(?,?,(SELECT last_sequence FROM person_event_sequences WHERE person_ref=?),'chat.personal.work.created','chat_work_conversion',?,?,?,?,?)`)
+        .run(eventRef,input.personRef,input.personRef,conversionRef,conversation.threadRef,JSON.stringify({conversionRef,chatRef:chat.chatRef,workConversationRef:conversation.workConversationRef,sourceMessageRefs:input.sourceMessageRefs}),now,now);
+      this.db.prepare(`INSERT INTO outbox_events(event_ref,status,attempt_count,available_at,claimed_by,claimed_until,published_at,last_error_json,updated_at) VALUES(?,'pending',0,?,NULL,NULL,NULL,NULL,?)`).run(eventRef,now,now);
+      const result={conversation,conversion:{conversionRef,chatRef:chat.chatRef,sourceMessageRefs:input.sourceMessageRefs,workConversationRef:conversation.workConversationRef,createdAt:now}};
+      this.storeWorkCommand(receiptScope,payloadHash,result,now);
+      return result;
+    })();
   }
 
   ensureHomeChat(input: {
@@ -1160,6 +1276,25 @@ export class ChatWorkDomainRepository {
     return append.immediate();
   }
 
+  /** Exact selected source rows for a durable project grant, never a reader impersonation. */
+  readProjectTransferSource(input:{personRef:string;agentRef:string;chatRef?:string;threadRef?:string;messageRefs:string[]}):{threadRef:string;threadKind:'home_chat'|'personal_chat';messages:ThreadMessage[]} {
+    const home = input.chatRef ? null : input.threadRef
+      ? this.getHomeChat(input.personRef, input.agentRef)
+      : this.ensureHomeChat({personRef:input.personRef,agentRef:input.agentRef,timezone:'Etc/UTC'});
+    if (!input.chatRef && !home) throw threadNotFound();
+    const selectedThread=input.chatRef?this.getPersonalChat(input.personRef,input.agentRef,input.chatRef).threadRef:home!.chat.threadRef;
+    if(input.threadRef&&selectedThread!==input.threadRef)throw threadNotFound();
+    this.requireThread({personRef:input.personRef,agentRef:input.agentRef,entryAudience:'personal',threadRef:selectedThread});
+    const row=this.db.prepare("SELECT thread_kind FROM interaction_threads WHERE thread_ref=?").get(selectedThread) as {thread_kind:string}|undefined;
+    if(!row||!['home_chat','personal_chat'].includes(row.thread_kind)||(!input.chatRef&&row.thread_kind!=='home_chat'))throw threadNotFound();
+    if(!input.messageRefs.length||input.messageRefs.length>100||new Set(input.messageRefs).size!==input.messageRefs.length)throw chatSourceInvalid();
+    const rows=this.db.prepare(`SELECT * FROM thread_messages WHERE thread_ref=? AND message_ref IN (${input.messageRefs.map(()=>'?').join(',')})`).all(selectedThread,...input.messageRefs) as Record<string,unknown>[];
+    if(rows.length!==input.messageRefs.length)throw chatSourceInvalid();
+    const attachments=this.attachmentsForMessageRefs(input.messageRefs);
+    const byRef=new Map(rows.map(row=>[String(row.message_ref),row]));
+    return {threadRef:selectedThread,threadKind:row.thread_kind as 'home_chat'|'personal_chat',messages:input.messageRefs.map(ref=>mapThreadMessage(byRef.get(ref)!,attachments.get(ref)??[]))};
+  }
+
   listThreadMessages(input: {
     personRef: string;
     familyRef?: string | null;
@@ -1213,6 +1348,7 @@ export class ChatWorkDomainRepository {
 
   createWorkFromChat(input: {
     personRef: string;
+    commandKey?: string;
     title: string;
     goal: string;
     source: {
@@ -1280,6 +1416,11 @@ export class ChatWorkDomainRepository {
         throw chatSourceInvalid();
       }
 
+      this.requireThread({personRef:input.personRef,agentRef:homeChat.agent_ref,entryAudience:'personal',threadRef:homeChat.thread_ref});
+      const receiptScope={personRef:input.personRef,agentRef:homeChat.agent_ref,sourceKind:'home' as const,sourceRef:input.source.homeChatStreamRef,commandKey:input.commandKey};
+      const payloadHash=integrationPayloadHash({title,goal,source:input.source,decisions:input.decisions,openQuestions:input.openQuestions});
+      const replay=this.replayWorkCommand<CreateWorkFromChatResult>(receiptScope,payloadHash);
+      if(replay) return replay;
       const now = this.now().toISOString();
       const conversation = this.insertWorkConversation({
         personRef: input.personRef,
@@ -1323,10 +1464,12 @@ export class ChatWorkDomainRepository {
         workConversationRef: stored.workConversationRef,
         createdAt: stored.createdAt
       };
-      return { conversation, conversion };
+      const result={conversation,conversion};
+      this.storeWorkCommand(receiptScope,payloadHash,result,now);
+      return result;
     });
 
-    return create();
+    return create.immediate();
   }
 
   getChatWorkConversion(
@@ -1529,13 +1672,17 @@ export class ChatWorkDomainRepository {
     threadRef: string;
   }): string {
     const row = this.db.prepare(
-      `SELECT family_ref, agent_ref FROM interaction_threads
+      `SELECT family_ref, agent_ref, thread_kind FROM interaction_threads
        WHERE thread_ref = ? AND person_ref = ? AND entry_audience = ?`
     ).get(input.threadRef, input.personRef, input.entryAudience) as
-      | { family_ref: string | null; agent_ref: string }
+      | { family_ref: string | null; agent_ref: string; thread_kind: string }
       | undefined;
     if (!row) throw threadNotFound();
     const agentRef = String(row.agent_ref);
+    if (row.thread_kind === "personal_chat") {
+      const native = this.db.prepare(`SELECT chat_ref FROM personal_chat_conversations WHERE thread_ref=? AND person_ref=? AND agent_ref=? AND entry_audience='personal' AND thread_kind='personal_chat'`).get(input.threadRef,input.personRef,agentRef);
+      if(!native || input.entryAudience!=="personal" || row.family_ref!==null) throw threadNotFound();
+    }
     if (input.entryAudience === "personal") {
       this.agentManagement.requireActiveMount(input.personRef, agentRef);
     } else {
@@ -1567,9 +1714,11 @@ export class ChatWorkDomainRepository {
       });
     }
     const row = this.db.prepare(
-      `SELECT 1 FROM interaction_threads
+      `SELECT 1 FROM interaction_threads t
        WHERE thread_ref = ? AND person_ref = ? AND agent_ref = ? AND entry_audience = ?
-         AND family_ref IS ?`
+         AND family_ref IS ? AND (thread_kind != 'personal_chat' OR EXISTS (
+           SELECT 1 FROM personal_chat_conversations c WHERE c.thread_ref=t.thread_ref AND c.person_ref=t.person_ref
+           AND c.agent_ref=t.agent_ref AND c.entry_audience=t.entry_audience AND c.thread_kind=t.thread_kind))`
     ).get(
       input.threadRef,
       input.personRef,

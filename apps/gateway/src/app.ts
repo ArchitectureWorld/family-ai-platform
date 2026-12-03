@@ -1,3 +1,13 @@
+import { DshCentralModels, type DshCentralRuntimeConfiguration, type LegacyDshBinding, type CentralMember } from './dshCentralModels.js';
+import { registerDshCentralModelsRoutes } from './dshCentralModelsRoutes.js';
+import { DshInvocationAuthority } from './dshInvocationAuthority.js';
+import { startDshAuthorityVerifier } from './dshInvocationTransport.js';
+import type {DshFederationDirectoryEntry} from './dshFederationDirectory.js';
+import { validateGatewayExecutionMode, type GatewayExecutionMode } from "./gatewayExecutionMode.js";
+import { buildMaintenanceApp } from "./maintenanceApp.js";
+import { registerProviderCostsRoutes } from "./providerCostsRoutes.js";
+import type { ProviderCostsConfig } from "./providerCosts.js";
+import {ProjectTransferRepository} from "./projectTransferRepository.js";
 import { registerSpeakerMonitorRoutes } from "./speakerMonitorRoutes.js";
 import type { SpeakerMonitorConfig } from "./speakerMonitor.js";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
@@ -84,7 +94,16 @@ import {
 export type GatewayMode = "test" | "development" | "production";
 
 export interface BuildGatewayAppOptions {
+  dshCentralModels?: DshCentralRuntimeConfiguration;
+  /** Explicit deployment/test opt-in; default disabled pending native acceptance. */
+  dshCancellationAgents?: readonly string[];
+  legacyDshBindings?: readonly LegacyDshBinding[];
+  dshInvocationBridge?: {authority:DshInvocationAuthority;socketPath:string};
+  /** Explicit DSH allowlist; never creates memberships or assignments. */
+  dshAgents?: readonly DshFederationDirectoryEntry[];
+  executionMode?: GatewayExecutionMode;
   speakerMonitor?: SpeakerMonitorConfig;
+  providerCosts?: ProviderCostsConfig;
   databasePath: string;
   databaseOpenRequest: GatewayDatabaseOpenRequest;
   attachmentRoot?: string;
@@ -107,6 +126,7 @@ export interface BuildGatewayAppOptions {
   productionAdminEntryPath?: string;
   productionAdminActivationPath?: string;
   adminWebOrigin?: string;
+  additionalAdminWebOrigin?: string;
   canvasBaseUrl?: string;
   canvasAllowContainerService?: boolean;
   canvasWorkflowClient?: CanvasWorkflowClient;
@@ -135,7 +155,9 @@ function errorBody(input: PublicError): PublicError {
 
 function mobileErrorRoute(request: FastifyRequest): boolean {
   const path = request.url.split("?", 1)[0] ?? request.url;
-  const chatWorkPath = path === "/api/v1/chat" ||
+  const chatWorkPath = path === "/api/v1/personal-chats" ||
+    path.startsWith("/api/v1/personal-chats/") ||
+    path === "/api/v1/chat" ||
     path.startsWith("/api/v1/chat/") ||
     path === "/api/v1/work-conversations" ||
     path.startsWith("/api/v1/work-conversations/") ||
@@ -250,6 +272,8 @@ function deviceRef(request: FastifyRequest): string | null {
 }
 
 export async function buildGatewayApp(options: BuildGatewayAppOptions) {
+  const executionMode = validateGatewayExecutionMode(options.executionMode, options.mode);
+  if (executionMode.maintenance === "validation") return buildMaintenanceApp();
   if (
     options.mode === "production" &&
     !options.providerAdapter &&
@@ -354,12 +378,14 @@ export async function buildGatewayApp(options: BuildGatewayAppOptions) {
       })
       : undefined
   );
+  const federationRepository = new FederationRepository(db, { now, ...(options.dshAgents === undefined ? {} : {dshAgents: options.dshAgents}) });
   const executionLinks = canvasWorkflowClient
     ? new WorkExecutionLinkService(
       chatWorkRepository,
       attachmentRepository,
       canvasWorkflowClient,
-      now
+      now,
+      federationRepository
     )
     : undefined;
   const mobileDeviceSummaryRepository = new MobileDeviceSummaryRepository(db);
@@ -369,15 +395,21 @@ export async function buildGatewayApp(options: BuildGatewayAppOptions) {
     (options.mode === "production" ? null : new FakeProviderAdapter());
   const providerRouter = options.providerRouter ??
     ProviderAdapterRouter.single("provider-profile:fake-local", providerAdapter!);
-  const federationRepository = new FederationRepository(db, { now });
   for (const service of options.federationServices ?? []) {
     federationRepository.provisionService(service);
   }
-  const federationService = new FederationService(
-    federationRepository,
-    providerRouter,
-    now
-  );
+    if (options.dshCentralModels && options.dshInvocationBridge)
+        throw Error('DSH_CENTRAL_DUPLICATE_AUTHORITY');
+    const centralModels = options.dshCentralModels ? new DshCentralModels(options.dshCentralModels, () => db.prepare(`SELECT p.person_ref AS personRef,p.display_name AS displayName,fm.family_role AS familyRole FROM family_memberships fm JOIN persons p ON p.person_ref=fm.person_ref WHERE fm.family_ref=? AND fm.status='active' AND p.status='active' ORDER BY fm.joined_at,p.person_ref`).all(options.dshCentralModels!.familyRef) as CentralMember[]) : undefined;
+    const invocationBridge = centralModels ? { authority: new DshInvocationAuthority({ approvalProvider: () => centralModels.approvals() }), socketPath: centralModels.config.socketPath } : options.dshInvocationBridge;
+    const federationService = new FederationService(federationRepository, providerRouter, now, invocationBridge?.authority, options.legacyDshBindings ?? options.dshCentralModels?.legacyDshBindings ?? [], options.dshCancellationAgents ?? []);
+    if (invocationBridge) {
+        const bridge = invocationBridge;
+        let verifier: Awaited<ReturnType<typeof startDshAuthorityVerifier>> | undefined;
+        app.addHook('onReady', async () => { verifier = await startDshAuthorityVerifier(bridge.authority, bridge.socketPath); });
+        app.addHook('onClose', async () => { bridge.authority.close(); await verifier?.close(); });
+    }
+
   const agentStatus: AgentStatusLookup = new AgentStatusService(
     db,
     providerRouter,
@@ -440,7 +472,8 @@ export async function buildGatewayApp(options: BuildGatewayAppOptions) {
       : {
           adminEntryPath: options.productionAdminEntryPath,
           activationPath: options.productionAdminActivationPath!,
-          adminWebOrigin: options.adminWebOrigin!
+          adminWebOrigin: options.adminWebOrigin!,
+          ...(options.additionalAdminWebOrigin === undefined ? {} : { additionalAdminWebOrigin: options.additionalAdminWebOrigin })
         })
   });
   registerFamilyRoutes(app, {
@@ -458,7 +491,8 @@ export async function buildGatewayApp(options: BuildGatewayAppOptions) {
   });
   registerFederationRoutes(app, {
     service: federationService,
-    entryAuthenticator
+    entryAuthenticator,
+    projectTransfers:{repository:new ProjectTransferRepository(db,chatWorkRepository,attachmentRepository,now),storage:attachmentStorage}
   });
   registerAdminPreviewPersistence(app, {
     mode: options.mode,
@@ -504,6 +538,8 @@ export async function buildGatewayApp(options: BuildGatewayAppOptions) {
     ...(executionLinks === undefined ? {} : { executionLinks }),
     now
   });
+  registerDshCentralModelsRoutes(app, {entryAuthenticator,...(centralModels?{store:centralModels}:{})});
+  registerProviderCostsRoutes(app, { entryAuthenticator, now, ...(options.providerCosts ? { config: options.providerCosts } : {}) });
   registerSpeakerMonitorRoutes(app, { entryAuthenticator, now, ...(options.speakerMonitor ? { config: options.speakerMonitor } : {}) });
   registerAdminWorkspaceRoutes(app, {
     workspace: adminWorkspaceRepository,

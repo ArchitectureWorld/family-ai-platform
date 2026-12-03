@@ -26,6 +26,7 @@ const rejectText = (path, pattern, code) => {
 
 const ROOT_PROVISION =
   "python3 apps/gateway/runtime/gateway_lock_exec.py --database-from-env GATEWAY_DATABASE_PATH -- node apps/gateway/dist/provisionFederationService.js";
+const ROOT_DSH_PROVISION = "python3 apps/gateway/runtime/gateway_lock_exec.py --database-from-env GATEWAY_DATABASE_PATH -- node apps/gateway/dist/provisionDshMemberCli.js";
 const ROOT_PROVISION_DEV = `npm run build:gateway && ${ROOT_PROVISION}`;
 const ROOT_RECOVERY = "python3 apps/gateway/runtime/gateway_lock_exec.py --database-from-env GATEWAY_DATABASE_PATH -- node apps/gateway/dist/recoverGatewayDatabase.js";
 const GATEWAY_RECOVERY = "python3 runtime/gateway_lock_exec.py --database-from-env GATEWAY_DATABASE_PATH -- node dist/recoverGatewayDatabase.js";
@@ -37,6 +38,7 @@ const protectedTargets = new Set([
   "apps/gateway/dist/index.js",
   "apps/gateway/dist/migrate.js",
   "apps/gateway/dist/provisionFederationService.js",
+  "apps/gateway/dist/provisionDshMemberCli.js",
   "apps/gateway/dist/recoverGatewayDatabase.js"
 ]);
 
@@ -127,6 +129,8 @@ try {
   const rootPackage = json("package.json");
   const allowed = new Map([
     ["package.json\0provision:federation-service", ROOT_PROVISION],
+    ["package.json\0provision:dsh-member", ROOT_DSH_PROVISION],
+    ["package.json\0provision:dsh-member:dev", `npm run build:gateway && ${ROOT_DSH_PROVISION}`],
     ["package.json\0provision:federation-service:dev", ROOT_PROVISION_DEV],
     ["package.json\0recover:gateway-database", ROOT_RECOVERY],
     ["package.json\0recover:gateway-database:dev", `npm run build:gateway && ${ROOT_RECOVERY}`],
@@ -182,7 +186,7 @@ try {
   requireOnce("scripts/member-preview-up.sh", /exec python3 "\$2" --database-from-env GATEWAY_DATABASE_PATH -- node apps\/gateway\/dist\/index\.js/u, "PREVIEW_COMMAND");
   requireOnce("scripts/test-runtime-retained-fixture.sh", /--database-from-env GATEWAY_DATABASE_PATH -- \\\n+  node apps\/gateway\/dist\/migrate\.js/u, "RETAINED_COMMAND");
   requireOnce("scripts/test-runtime-retained-fixture.sh", /command:\["node","apps\/gateway\/dist\/migrate\.js","--database","\/runtime\/data\/gateway\.sqlite"\]/u, "RETAINED_DEFINITION");
-  rejectText("scripts/test-runtime-retained-fixture.sh", /(?:^|\n)\s*node "\$ROOT_DIR\/apps\/gateway\/dist\/(?:index|migrate|provisionFederationService|recoverGatewayDatabase)\.js"/u, "RETAINED_DIRECT_NODE");
+  rejectText("scripts/test-runtime-retained-fixture.sh", /(?:^|\n)\s*node "\$ROOT_DIR\/apps\/gateway\/dist\/(?:index|migrate|provisionFederationService|provisionDshMemberCli|recoverGatewayDatabase)\.js"/u, "RETAINED_DIRECT_NODE");
   rejectText("scripts/federation-bootstrap-runtime.test.mjs", /spawnSync\("python3", \[\s*lockLauncher,\s*"--database-from-env"/u, "HOST_PRODUCTION_LAUNCHER");
   rejectText("docs/development/2026-08-29-federation-service-bootstrap.md", /--entrypoint\s+node|--role\b/u, "DOCS_DIRECT_NODE");
   requireOnce("docs/development/2026-08-29-federation-service-bootstrap.md", /GATEWAY_DATABASE_PATH=\/absolute\/protected\/runtime\/gateway\.sqlite npm --silent run provision:federation-service -- \\\n+(?:.*\n){3}  --database \/absolute\/protected\/runtime\/gateway\.sqlite/u, "DOCS_NPM_DATABASE_IDENTITY");

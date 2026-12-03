@@ -16,6 +16,7 @@ import { inspectAttachmentPrefix } from "./attachmentPolicy.js";
 import type { AttachmentStorage } from "./attachmentStorage.js";
 import {
   requireEntryRequest,
+  requireEntryRequestWithSession,
   type EntrySessionAuthenticator
 } from "./entrySessionAuth.js";
 import { GatewayDomainError } from "./service.js";
@@ -106,6 +107,20 @@ export function registerAttachmentRoutes(
     entryAuthenticator: EntrySessionAuthenticator;
   }
 ): void {
+  // Completion owns the digest's shared final blob until commit or compensation.
+  // Distinct digests remain concurrent; a retry cannot delete an in-flight peer's blob.
+  const completionTails = new Map<string,Promise<void>>();
+  async function completeSerially<T>(digest:string, operation:()=>Promise<T>):Promise<T> {
+    const previous=completionTails.get(digest) ?? Promise.resolve();
+    let release!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    const tail=previous.then(()=>gate);
+    completionTails.set(digest,tail);
+    await previous;
+    try { return await operation(); }
+    finally { release(); if(completionTails.get(digest)===tail) completionTails.delete(digest); }
+  }
+
   app.addContentTypeParser(
     "application/octet-stream",
     (_request, payload, done) => done(null, payload)
@@ -127,15 +142,16 @@ export function registerAttachmentRoutes(
       personRef: context.person.personRef,
       fileName: command.fileName,
       declaredMediaType: command.mediaType,
-      sizeBytes: command.sizeBytes
+      sizeBytes: command.sizeBytes,
+      ...(command.commandKey === undefined ? {} : {commandKey:command.commandKey,expectedSha256:command.expectedSha256!})
     });
     return reply.code(201).send(attachmentUploadCreateResponseSchema.parse({
       protocolVersion: CHAT_WORK_PROTOCOL_VERSION,
       attachmentRef: attachment.attachmentRef,
       chunkBytes: ATTACHMENT_CHUNK_BYTES,
       chunkCount: chunkCount(attachment.sizeBytes),
-      receivedChunkIndexes: [],
-      expiresAt: attachment.expiresAt
+      receivedChunkIndexes: input.repository.listChunks({familyRef:context.family.familyRef,personRef:context.person.personRef,attachmentRef:attachment.attachmentRef}).map(chunk=>chunk.chunkIndex),
+      expiresAt: input.repository.uploadExpiresAt(attachment)
     }));
   });
 
@@ -143,11 +159,8 @@ export function registerAttachmentRoutes(
     "/api/v1/attachments/uploads/:attachmentRef/chunks/:chunkIndex",
     { bodyLimit: ATTACHMENT_CHUNK_BYTES },
     async (request) => {
-      const context = requireEntryRequest(
-        request,
-        input.entryAuthenticator,
-        "personal"
-      );
+      const authenticated = requireEntryRequestWithSession(request,input.entryAuthenticator,"personal");
+      const context = authenticated.context;
       const params = parseRequest(
         chunkParamsSchema,
         request.params,
@@ -203,6 +216,8 @@ export function registerAttachmentRoutes(
         });
         let replayed: boolean;
         try {
+        const current=requireEntryRequestWithSession(request,input.entryAuthenticator,"personal");
+        if(current.entrySessionRef!==authenticated.entrySessionRef || current.context.person.personRef!==context.person.personRef || current.context.family.familyRef!==context.family.familyRef) throw new GatewayDomainError('ENTRY_SESSION_INVALID',401,'permission',false,'入口会话身份已经变化。');
           replayed = input.repository.recordChunk({
             familyRef: context.family.familyRef,
             personRef: context.person.personRef,
@@ -235,11 +250,8 @@ export function registerAttachmentRoutes(
   app.post(
     "/api/v1/attachments/uploads/:attachmentRef/complete",
     async (request) => {
-      const context = requireEntryRequest(
-        request,
-        input.entryAuthenticator,
-        "personal"
-      );
+      const authenticated = requireEntryRequestWithSession(request,input.entryAuthenticator,"personal");
+      const context = authenticated.context;
       const params = parseRequest(
         attachmentParamsSchema,
         request.params,
@@ -250,11 +262,19 @@ export function registerAttachmentRoutes(
         request.body,
         "附件校验值、分片数量或协议版本不正确。"
       );
-      const attachment = input.repository.requireUploading({
+      // Reject an incompatible keyed digest before entering the shared-blob lane.
+      input.repository.requireCompletable({familyRef:context.family.familyRef,personRef:context.person.personRef,attachmentRef:params.attachmentRef,sha256:command.sha256});
+      return completeSerially(command.sha256,async()=>{
+      const admitted=requireEntryRequestWithSession(request,input.entryAuthenticator,"personal");
+      if(admitted.entrySessionRef!==authenticated.entrySessionRef || admitted.context.person.personRef!==context.person.personRef || admitted.context.family.familyRef!==context.family.familyRef) throw new GatewayDomainError('ENTRY_SESSION_INVALID',401,'permission',false,'入口会话身份已经变化。');
+      const attachment = input.repository.requireCompletable({
         familyRef: context.family.familyRef,
         personRef: context.person.personRef,
-        attachmentRef: params.attachmentRef
+        attachmentRef: params.attachmentRef,
+        sha256:command.sha256
       });
+      if(command.chunkCount !== chunkCount(attachment.sizeBytes)) throw new GatewayDomainError('ATTACHMENT_COMMAND_CONFLICT',409,'conflict',false,'附件分片数量与上传命令不同。');
+      if(attachment.state === 'ready' || attachment.state === 'attached') return attachmentCompleteResponseSchema.parse({protocolVersion:CHAT_WORK_PROTOCOL_VERSION,attachment:input.repository.publicMetadata(attachment)});
       const expectedCount = chunkCount(attachment.sizeBytes);
       const chunks = input.repository.listChunks({
         familyRef: context.family.familyRef,
@@ -294,6 +314,8 @@ export function registerAttachmentRoutes(
         if (inspection.kind === "utf8-text") {
           await input.storage.validateUtf8Text(assembled.storageKey);
         }
+        const current=requireEntryRequestWithSession(request,input.entryAuthenticator,"personal");
+        if(current.entrySessionRef!==authenticated.entrySessionRef || current.context.person.personRef!==context.person.personRef || current.context.family.familyRef!==context.family.familyRef) throw new GatewayDomainError('ENTRY_SESSION_INVALID',401,'permission',false,'入口会话身份已经变化。');
         const completed = input.repository.completeUpload({
           familyRef: context.family.familyRef,
           personRef: context.person.personRef,
@@ -315,6 +337,7 @@ export function registerAttachmentRoutes(
         }
         return attachmentError(error);
       }
+      });
     }
   );
 

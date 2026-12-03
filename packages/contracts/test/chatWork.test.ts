@@ -501,3 +501,10 @@ describe("Chat / Work protocol v1 cross-field invariants", () => {
     ).toBe(false);
   });
 });
+
+ it('pairs optional upload command identity with a whole-file digest and retains legacy uploads',()=>{
+   const base={protocolVersion:1,fileName:'synthetic.txt',mediaType:'text/plain',sizeBytes:8};
+   expect(attachmentUploadCreateRequestSchema.safeParse(base).success).toBe(true);
+   expect(attachmentUploadCreateRequestSchema.safeParse({...base,commandKey:'stable-key',expectedSha256:'a'.repeat(64)}).success).toBe(true);
+   for(const bad of [{...base,commandKey:'stable-key'},{...base,expectedSha256:'a'.repeat(64)},{...base,commandKey:'',expectedSha256:'a'.repeat(64)},{...base,commandKey:'x'.repeat(201),expectedSha256:'a'.repeat(64)},{...base,commandKey:'stable-key',expectedSha256:'A'.repeat(64)},{...base,commandKey:'stable-key',expectedSha256:'a'.repeat(64),owner:'forged'}]) expect(attachmentUploadCreateRequestSchema.safeParse(bad).success).toBe(false);
+ });

@@ -268,3 +268,8 @@ describe("Family federation and Agent invocation contracts v1", () => {
     }).success).toBe(false);
   });
 });
+
+it('accepts explicit DSH descriptors without widening Hermes runtime names',()=>{
+ expect(agentDescriptorV1Schema.parse({...agent,agentRef:'agent:dsh-example',runtime:'dsh-local'}).runtime).toBe('dsh-local');
+ expect(agentDescriptorV1Schema.safeParse({...agent,runtime:'arbitrary-local'}).success).toBe(false);
+});

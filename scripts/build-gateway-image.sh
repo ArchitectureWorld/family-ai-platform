@@ -10,6 +10,38 @@ fail() {
   exit 1
 }
 
+# A tag lookup never proves a pinned material. Verify digest, platform and image Id.
+resolve_pinned_base_image() {
+  local base_ref="$1" base_digest="$2" platform="$3" attempt verified
+  [[ "$platform" == linux/amd64 && "$base_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  for attempt in 0 1; do
+    if verified="$(docker image inspect "$base_ref@$base_digest" 2>/dev/null | node -e '
+      let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end",()=>{
+        try {
+          const [ref,digest]=process.argv.slice(1), images=JSON.parse(input);
+          const normalize=repo=>{
+            const pieces=repo.split("/");
+            if(pieces[0]==="docker.io" || pieces[0]==="index.docker.io")pieces.shift();
+            else if(pieces[0].includes(".") || pieces[0].includes(":") || pieces[0]==="localhost")return repo;
+            if(pieces.length===1)pieces.unshift("library");
+            return "docker.io/"+pieces.join("/");
+          };
+          const repo=normalize(ref.replace(/:[^/:]+$/, "")), image=images[0];
+          if(images.length!==1 || !image || image.Os!=="linux" || image.Architecture!=="amd64"
+            || !/^sha256:[0-9a-f]{64}$/.test(image.Id) || !Array.isArray(image.RepoDigests)
+            || !image.RepoDigests.some(value=>typeof value==="string" && value.split("@").length===2
+              && normalize(value.split("@")[0])===repo && value.split("@")[1]===digest))process.exit(1);
+          process.stdout.write(image.Id);
+        } catch {process.exit(1);}
+      });' "$base_ref" "$base_digest")"; then
+      printf '%s' "$verified"
+      return 0
+    fi
+    [[ "$attempt" == 0 ]] || return 1
+    docker pull --platform "$platform" "$base_ref@$base_digest" >/dev/null || return 1
+  done
+}
+
 SOURCE_INPUT=""
 EXPECTED_INPUT=""
 OUTPUT_DIR=""
@@ -131,8 +163,7 @@ TOOLCHAIN_MATERIAL="python3=$PYTHON3_VERSION;make=$MAKE_VERSION;g++=$GXX_VERSION
 [[ "$PLATFORM" == linux/amd64 && "$BASE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail BASE_MATERIAL_INVALID
 [[ "$PYTHON3_VERSION" == "$EXPECTED_PYTHON_VERSION-"* ]] || fail PYTHON_VERSION_INVALID
 
-docker pull --platform "$PLATFORM" "$BASE_REF@$BASE_DIGEST" >/dev/null
-RESOLVED_BASE="$(docker image inspect --format '{{.Id}}' "$BASE_REF@$BASE_DIGEST")"
+RESOLVED_BASE="$(resolve_pinned_base_image "$BASE_REF" "$BASE_DIGEST" "$PLATFORM")" || fail BASE_IMAGE_RESOLUTION_FAILED
 [[ "$RESOLVED_BASE" =~ ^sha256:[0-9a-f]{64}$ ]] || fail BASE_IMAGE_RESOLUTION_FAILED
 
 IMAGE_TAG="family-ai-platform/gateway:$SOURCE_COMMIT"

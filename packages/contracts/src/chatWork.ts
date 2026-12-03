@@ -67,9 +67,16 @@ export const attachmentUploadCreateRequestSchema = z
     protocolVersion: protocolVersionSchema,
     fileName: attachmentFileNameSchema,
     mediaType: attachmentMediaTypeSchema,
-    sizeBytes: z.number().int().positive().max(MAX_FILE_BYTES)
+    sizeBytes: z.number().int().positive().max(MAX_FILE_BYTES),
+    commandKey: z.string().min(1).max(200).optional(),
+    expectedSha256: sha256Schema.optional()
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    if ((value.commandKey === undefined) !== (value.expectedSha256 === undefined)) {
+      context.addIssue({code: "custom", message: "commandKey and expectedSha256 must be supplied together"});
+    }
+  });
 
 export const attachmentUploadCreateResponseSchema = z
   .object({
@@ -445,6 +452,7 @@ export const sendThreadMessageResponseSchema = z
 const createWorkFromChatBaseSchema = z
   .object({
     protocolVersion: protocolVersionSchema,
+    commandKey: z.string().min(1).max(200).optional(),
     title: titleSchema,
     goal: goalSchema,
     source: z

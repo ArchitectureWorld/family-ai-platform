@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   assetRefSchema,
   type AssetRef,
@@ -115,6 +115,8 @@ export class AttachmentRepository {
     fileName: string;
     declaredMediaType: string;
     sizeBytes: number;
+    commandKey?: string;
+    expectedSha256?: string;
   }): AttachmentRecord {
     if (
       !Number.isSafeInteger(input.sizeBytes) ||
@@ -128,7 +130,13 @@ export class AttachmentRepository {
         "附件大小不正确。"
       );
     }
+    if ((input.commandKey === undefined) !== (input.expectedSha256 === undefined)
+      || (input.commandKey !== undefined && (input.commandKey.length < 1 || input.commandKey.length > 200))
+      || (input.expectedSha256 !== undefined && !/^[a-f0-9]{64}$/.test(input.expectedSha256))) {
+      throw domainError("REQUEST_INVALID", 400, "validation", "附件命令标识和校验值不正确。");
+    }
     const fileName = normalizeAttachmentName(input.fileName);
+    const payloadHash = createHash("sha256").update(JSON.stringify({familyRef:input.familyRef,personRef:input.personRef,fileName,mediaType:input.declaredMediaType,sizeBytes:input.sizeBytes,expectedSha256:input.expectedSha256 ?? null})).digest("hex");
     const reserve = this.db.transaction(() => {
       const membership = this.db.prepare(
         `SELECT 1 FROM family_memberships
@@ -141,6 +149,16 @@ export class AttachmentRepository {
           "permission",
           "没有找到这个附件。"
         );
+      }
+      if (input.commandKey !== undefined) {
+        const receipt = this.db.prepare(`SELECT payload_hash,attachment_ref FROM attachment_upload_command_receipts WHERE family_ref=? AND person_ref=? AND command_key=?`).get(input.familyRef,input.personRef,input.commandKey) as {payload_hash:string;attachment_ref:string}|undefined;
+        if (receipt) {
+          if (receipt.payload_hash !== payloadHash) throw domainError("ATTACHMENT_COMMAND_CONFLICT",409,"conflict","附件命令已经用于不同内容。");
+          const stored = this.requireOwned(input.familyRef,input.personRef,receipt.attachment_ref);
+          if (stored.state === "uploading") this.requireUploading({...input,attachmentRef:stored.attachmentRef});
+          else if (stored.state !== "ready" && stored.state !== "attached") throw domainError("ATTACHMENT_UPLOAD_EXPIRED",409,"conflict","附件上传已经失效。");
+          return stored;
+        }
       }
       if (
         this.familyReservedBytes(input.familyRef) + input.sizeBytes >
@@ -178,6 +196,9 @@ export class AttachmentRepository {
         createdAt,
         expiresAt
       );
+      if (input.commandKey !== undefined) {
+        this.db.prepare(`INSERT INTO attachment_upload_command_receipts(family_ref,person_ref,command_key,payload_hash,expected_sha256,attachment_ref,original_expires_at,created_at) VALUES(?,?,?,?,?,?,?,?)`).run(input.familyRef,input.personRef,input.commandKey,payloadHash,input.expectedSha256!,attachmentRef,expiresAt,createdAt);
+      }
       return this.getOwned(
         input.familyRef,
         input.personRef,
@@ -193,12 +214,25 @@ export class AttachmentRepository {
     attachmentRef: string
   ): AttachmentRecord | null {
     const row = this.db.prepare(
-      `SELECT * FROM attachments
-       WHERE attachment_ref = ? AND family_ref = ? AND owner_person_ref = ?`
+      `SELECT a.* FROM attachments a JOIN family_memberships m ON m.family_ref=a.family_ref AND m.person_ref=a.owner_person_ref AND m.status='active'
+       WHERE a.attachment_ref = ? AND a.family_ref = ? AND a.owner_person_ref = ?`
     ).get(attachmentRef, familyRef, personRef) as
       | Record<string, unknown>
       | undefined;
     return row ? mapAttachment(row) : null;
+  }
+
+  uploadExpiresAt(attachment: AttachmentRecord): string {
+    const receipt=this.db.prepare('SELECT original_expires_at FROM attachment_upload_command_receipts WHERE attachment_ref=?').get(attachment.attachmentRef) as {original_expires_at:string}|undefined;
+    return receipt?.original_expires_at ?? attachment.expiresAt!;
+  }
+
+  requireCompletable(input: {familyRef:string;personRef:string;attachmentRef:string;sha256:string}): AttachmentRecord {
+    const attachment=this.requireOwned(input.familyRef,input.personRef,input.attachmentRef);
+    const receipt=this.db.prepare('SELECT expected_sha256 FROM attachment_upload_command_receipts WHERE attachment_ref=?').get(input.attachmentRef) as {expected_sha256:string}|undefined;
+    if ((receipt && receipt.expected_sha256 !== input.sha256) || (attachment.sha256 && attachment.sha256 !== input.sha256)) throw domainError('ATTACHMENT_COMMAND_CONFLICT',409,'conflict','附件校验值与上传命令不同。');
+    if (attachment.state === 'ready' || attachment.state === 'attached') return attachment;
+    return this.requireUploading(input);
   }
 
   private requireOwned(
@@ -327,7 +361,8 @@ export class AttachmentRepository {
     storageKey: string;
   }): AttachmentRecord {
     const complete = this.db.transaction(() => {
-      this.requireUploading(input);
+      const current=this.requireCompletable(input);
+      if (current.state === 'ready' || current.state === 'attached') return current;
       const completedAt = this.now().toISOString();
       this.db.prepare(
         `UPDATE attachments
