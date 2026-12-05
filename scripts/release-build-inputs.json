@@ -69,6 +69,8 @@
     { "pattern": "apps/agent-broker/test/**", "classification": "quality-tool" },
     { "pattern": "packages/**", "classification": "runtime-build" },
     { "pattern": ".github/**", "classification": "quality-tool" },
+    { "pattern": "deploy/family-workbench/*.test.mjs", "classification": "quality-tool" },
+    { "pattern": "deploy/family-workbench/**", "classification": "runtime-build" },
     { "pattern": ".gitleaks.toml", "classification": "quality-tool" },
     { "pattern": "vitest.config.ts", "classification": "quality-tool" },
     { "pattern": "apps/gateway/test/**", "classification": "quality-tool" },
