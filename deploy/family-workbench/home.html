@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>家居 3D · Family AI</title>
+  <link rel="stylesheet" href="/admin/assets/unified/workbench.css">
+  <link rel="stylesheet" href="./home.css">
+  <script type="module" src="./home.mjs"></script>
+</head>
+<body class="home-view">
+  <main class="home-main">
+    <h1>家居 3D</h1>
+    <nav class="home-areas" aria-label="选择家庭区域">
+      <button type="button" data-area="north" aria-pressed="true">北露台平面</button>
+      <button type="button" data-area="interior" aria-pressed="false">室内 3D</button>
+      <button type="button" data-area="south" aria-pressed="false">南露台 3D</button>
+    </nav>
+    <p id="home-feedback" role="status">已显示北露台平面。</p>
+    <section class="home-stage" aria-label="家庭空间视图">
+      <canvas id="home-plan" aria-label="北露台平面图"></canvas>
+      <div id="home-scene" hidden></div>
+    </section>
+  </main>
+  <!-- NORTH_PLAN -->
+</body>
+</html>

@@ -1,0 +1,15 @@
+.home-view { margin: 0; background: var(--unified-paper); color: var(--unified-text); font: 16px system-ui, sans-serif; }
+.home-main { max-width: 1220px; box-sizing: border-box; margin: auto; padding: 8px clamp(12px, 3vw, 32px) 20px; }
+.home-main h1 { font-size: clamp(22px, 4vw, 30px); margin: 0 0 12px; }
+.home-areas { display: flex; flex-wrap: wrap; gap: 7px; }
+.home-areas button, #home-feedback button {
+  min-height: 44px; padding: 6px 11px; border: 1px solid var(--unified-border); border-radius: var(--unified-radius);
+  background: var(--unified-surface); color: var(--unified-green); font: inherit; cursor: pointer;
+}
+.home-areas button[aria-pressed=true] { background: var(--unified-green); color: #fff; }
+.home-view :focus-visible { outline: 2px solid var(--unified-green); outline-offset: 3px; }
+#home-feedback { min-height: 24px; margin: 10px 0; }
+#home-feedback button { margin-inline-start: 8px; }
+.home-stage { height: max(320px, calc(100dvh - 165px)); overflow: hidden; border: 1px solid var(--unified-border); border-radius: var(--unified-radius); background: var(--unified-surface); }
+#home-plan, #home-scene, #home-scene iframe { width: 100%; height: 100%; display: block; border: 0; }
+.home-view [hidden] { display: none !important; }
