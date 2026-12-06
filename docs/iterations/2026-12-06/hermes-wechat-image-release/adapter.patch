@@ -1,0 +1,25 @@
+--- adapter.py
++++ adapter.py
+@@ -21,2 +21,3 @@
+ from .owner_history import TOOLSET as HISTORY_TOOLSET, history_turn,register_history_tool
++from .private_image_transport import admit_image,handle_image
+ 
+@@ -70,2 +71,3 @@
+         self.family_group_status_start=float("inf")
++        self.private_image_task=None
+     def toolsets_for_source(self,source):
+@@ -149,2 +151,14 @@
+                         base=get_hermes_home()/'agent-wechat-zhuning'
++                        image_admitted=admit_image(base,event,at)
++                        if image_admitted is not None:
++                            if self.private_image_task is not None and not self.private_image_task.done():
++                                await self.send(chat,'上一张图还在处理中，这次没有提交。',reply_to=event.id)
++                            else:
++                                async def send_current_image(home,bridge,event,seen,activated):
++                                    state=await asyncio.to_thread(handle_image,home,bridge,event,seen,activated)
++                                    if state in ('generation_unverified','upload_unverified','send_unverified','submitted_unverified'):
++                                        log.warning('Private image terminal state not confirmed: %s',state)
++                                self.private_image_task=asyncio.create_task(send_current_image(base,self.bridge,event,at,image_admitted))
++                            self.db.mark(chat,event.id,'native_dispatched')
++                            continue
+                         answer=await asyncio.to_thread(dispatch_household_rule,event,base,at,self.family_rule_start)
