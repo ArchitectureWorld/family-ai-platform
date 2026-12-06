@@ -1,0 +1,511 @@
+--- a/apps/gateway/admin-public/admin-api.js
++++ b/apps/gateway/admin-public/admin-api.js
+@@ -1,6 +1,7 @@
+ import { normalizeDshModelConfig } from "./admin-dsh-models.js";
+ import { normalizeProviderCostsResponse } from "./admin-provider-costs.js";
+ import { normalizeSpeakerResponse } from "./admin-speakers.js";
++import { normalizeHomeAssistantResponse } from "./admin-home-assistant.js";
+ import { adminHeaders, validateAdminCredential } from "./admin-entry.js";
+ 
+ const FAMILY_ROLES = new Set(["adult", "child", "elder"]);
+@@ -518,6 +519,16 @@
+   }
+ 
+   return Object.freeze({
++    async homeAssistantStatus({ signal } = {}) {
++      let value;
++      try { value = await request("/api/v1/admin/home-assistant/readiness", { signal }); }
++      catch (error) {
++        if (error instanceof AdminApiError && error.status === 404) return {status:"not_configured"};
++        throw error;
++      }
++      try { return normalizeHomeAssistantResponse(value); }
++      catch { throw new AdminApiError("ADMIN_HA_RESPONSE_INVALID", 502); }
++    },
+     async speakers({ signal } = {}) {
+       const value = await request("/api/v1/admin/speakers", { signal });
+       try { return normalizeSpeakerResponse(value); }
+--- /dev/null
++++ b/apps/gateway/admin-public/admin-home-assistant.js
+@@ -0,0 +1,90 @@
++const STATUS_LABELS = Object.freeze({
++  not_configured: "未配置 · 尚未连接 Home Assistant",
++  credentials_not_configured: "未配置读取凭证 · 未查询设备",
++  credentials_rejected: "Home Assistant 未授权读取 · 未获取设备状态",
++  upstream_unavailable: "无法读取 Home Assistant · 未获取设备状态",
++  loading: "正在读取 Home Assistant 状态…",
++  permission: "当前入口无权查看此状态",
++  invalid: "无法验证设备状态 · 未显示数据"
++});
++const SOURCE_STATES = new Set(["not_configured", "credentials_not_configured", "credentials_rejected", "upstream_unavailable"]);
++const WORDS = Object.freeze({
++  on:"开", off:"关", "clear-night":"夜间晴朗", cloudy:"阴天", exceptional:"异常天气", fog:"雾",
++  hail:"冰雹", lightning:"雷电", "lightning-rainy":"雷雨", partlycloudy:"多云",
++  pouring:"强降雨", rainy:"雨", snowy:"雪", "snowy-rainy":"雨夹雪", sunny:"晴",
++  windy:"有风", "windy-variant":"阵风"
++});
++const UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
++function isRecord(value) { return value !== null && typeof value === "object" && !Array.isArray(value); }
++function stateIsAllowed(state) {
++  return typeof state === "string" && (state === "unknown" || state === "unavailable" || Object.hasOwn(WORDS, state) ||
++    (state.length <= 40 && /^-?\d+(?:\.\d+)?$/u.test(state) && Number.isFinite(Number(state))));
++}
++
++export function normalizeHomeAssistantResponse(value) {
++  const invalid = () => { throw new Error("ADMIN_HA_RESPONSE_INVALID"); };
++  if (!isRecord(value)) invalid();
++  if (SOURCE_STATES.has(value.status)) return {status: value.status};
++  if (value.status !== "connected" || !isRecord(value.observation)) invalid();
++  const {state, updatedAt, provenance} = value.observation;
++  if (provenance !== "ha_reported" || !stateIsAllowed(state) || typeof updatedAt !== "string" || !UTC.test(updatedAt)) invalid();
++  const epoch = Date.parse(updatedAt);
++  if (!Number.isFinite(epoch) || new Date(epoch).toISOString() !== updatedAt) invalid();
++  return {status: "connected", observation:{state, updatedAt, provenance}};
++}
++
++export function createHomeAssistantCard({root, api, documentRef = document, onAuthenticationError = () => {}}) {
++  let destroyed = false;
++  let pending = false;
++  const controller = new AbortController();
++  const node = (tag, text) => { const n = documentRef.createElement(tag); n.textContent = text; return n; };
++  const h = node("h3", "Home Assistant · 单项只读状态");
++  const state = node("p", "");
++  state.setAttribute("role", "status");
++  const metadata = node("p", "");
++  metadata.className = "speaker-meta";
++  const refreshButton = node("button", "刷新状态");
++  refreshButton.type = "button";
++  refreshButton.addEventListener("click", () => { void refresh(); });
++  function render(value) {
++    metadata.textContent = "";
++    metadata.hidden = true;
++    if (value.status !== "connected") {
++      state.textContent = STATUS_LABELS[value.status] ?? STATUS_LABELS.invalid;
++      return;
++    }
++    const data = value.observation;
++    state.textContent = data.state === "unknown" ? "已连接 · 实体状态未知" :
++      data.state === "unavailable" ? "已连接 · 实体暂不可用" :
++      "已连接 · 最近上报：" + (WORDS[data.state] ?? data.state);
++    // Deliberately label as last reported, not as continuously observed or automatically refreshed.
++    metadata.textContent = "来源：Home Assistant 上报 · HA 最后更新：" + data.updatedAt;
++    metadata.hidden = false;
++  }
++  async function refresh() {
++    if (destroyed || pending) return;
++    pending = true;
++    refreshButton.disabled = true;
++    render({status:"loading"});
++    try {
++      const result = normalizeHomeAssistantResponse(await api.homeAssistantStatus({signal: controller.signal}));
++      if (!destroyed) render(result);
++    } catch(e) {
++      if (destroyed) return;
++      render({status:e?.status === 403 ? "permission" : e?.code === "ADMIN_HA_RESPONSE_INVALID" ? "invalid" : "upstream_unavailable"});
++      if (e?.status === 401 || e?.code === "DEVICE_REVOKED") onAuthenticationError();
++    } finally {
++      if (!destroyed) refreshButton.disabled = false;
++      pending = false;
++    }
++  }
++  root.replaceChildren(h, state, metadata, refreshButton);
++  root.hidden = false;
++  const ready = refresh();
++  return Object.freeze({ready, refresh, destroy() {
++    destroyed = true;
++    controller.abort();
++    root.hidden = true;
++    root.replaceChildren();
++  }});
++}
+--- a/apps/gateway/admin-public/admin.js
++++ b/apps/gateway/admin-public/admin.js
+@@ -2,6 +2,7 @@
+ import { createProviderCostsMonitor } from "./admin-provider-costs.js";
+ import { adminLoginState, showAdminAccountForm } from "./admin-login.js";
+ import { createSpeakerMonitor } from "./admin-speakers.js";
++import { createHomeAssistantCard } from "./admin-home-assistant.js";
+ import {
+   ADMIN_CLEAN_PATH,
+   captureAdminHandoff,
+@@ -36,6 +37,7 @@
+ let activePairingDismissal = null;
+ let activeWorkspace = null;
+ let activeSpeakers = null;
++let activeHomeAssistant = null;
+ let activeDshModels = null;
+ const dshModelsPage = document.querySelector("#admin-dsh-models-page");
+ function destroyDshModelSettings() { activeDshModels?.destroy(); activeDshModels = null; }
+@@ -49,6 +51,8 @@
+ function destroySpeakerMonitor() {
+   activeSpeakers?.destroy();
+   activeSpeakers = null;
++  activeHomeAssistant?.destroy();
++  activeHomeAssistant = null;
+ }
+ let activeManagementApi = null;
+ let activeMemberCountRefresh = null;
+@@ -142,6 +146,13 @@
+     if (activeSpeakers === null) {
+       activeSpeakers = createSpeakerMonitor({ root: devicesPage, api: activeManagementApi, onAuthenticationError: () => showAdminState("recovery-required") });
+       void activeSpeakers.ready;
++    }
++    if (activeHomeAssistant === null) {
++      const root = document.querySelector("#admin-home-assistant-root");
++      if (root) {
++        activeHomeAssistant = createHomeAssistantCard({root, api: activeManagementApi, onAuthenticationError: () => showAdminState("recovery-required")});
++        void activeHomeAssistant.ready;
++      }
+     }
+   } else destroySpeakerMonitor();
+   providerCostsPage.hidden = name !== "provider-costs";
+--- a/apps/gateway/admin-public/index.html
++++ b/apps/gateway/admin-public/index.html
+@@ -47,6 +47,7 @@
+             <aside class="admin-overview-side" aria-label="平台与设备">
+               <section id="admin-agents-page" aria-label="平台Agent管理"></section>
+               <section id="admin-devices-page" aria-label="家庭音箱状态"></section>
++              <section id="admin-home-assistant-root" class="speaker-card" aria-label="Home Assistant 状态"></section>
+             </aside>
+           </div>
+         </div>
+--- a/apps/gateway/src/adminWeb.ts
++++ b/apps/gateway/src/adminWeb.ts
+@@ -100,6 +100,7 @@
+   registerTextAsset(app, "/admin/assets/admin-dsh-models.js", "admin-dsh-models.js", "text/javascript; charset=utf-8");
+   registerTextAsset(app, "/admin/assets/admin-provider-costs.js", "admin-provider-costs.js", "text/javascript; charset=utf-8");
+   registerTextAsset(app, "/admin/assets/admin-speakers.js", "admin-speakers.js", "text/javascript; charset=utf-8");
++  registerTextAsset(app, "/admin/assets/admin-home-assistant.js", "admin-home-assistant.js", "text/javascript; charset=utf-8");
+   registerTextAsset(
+     app,
+     "/admin/assets/admin-workspace.js",
+--- a/apps/gateway/src/app.ts
++++ b/apps/gateway/src/app.ts
+@@ -9,6 +9,7 @@
+ import type { ProviderCostsConfig } from "./providerCosts.js";
+ import {ProjectTransferRepository} from "./projectTransferRepository.js";
+ import { registerSpeakerMonitorRoutes } from "./speakerMonitorRoutes.js";
++import { registerHomeAssistantReadRoutes, type HaBinding } from "./homeAssistantReadRoutes.js";
+ import type { SpeakerMonitorConfig } from "./speakerMonitor.js";
+ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+ import { dirname, join } from "node:path";
+@@ -106,6 +107,7 @@
+   dshAgents?: readonly DshFederationDirectoryEntry[];
+   executionMode?: GatewayExecutionMode;
+   speakerMonitor?: SpeakerMonitorConfig;
++  homeAssistantRead?: HaBinding | undefined;
+   providerCosts?: ProviderCostsConfig;
+   databasePath: string;
+   databaseOpenRequest: GatewayDatabaseOpenRequest;
+@@ -553,6 +555,9 @@
+   registerDshCentralModelsRoutes(app, {entryAuthenticator,...(centralModels?{store:centralModels}:{})});
+   registerProviderCostsRoutes(app, { entryAuthenticator, now, ...(options.providerCosts ? { config: options.providerCosts } : {}) });
+   registerSpeakerMonitorRoutes(app, { entryAuthenticator, now, ...(options.speakerMonitor ? { config: options.speakerMonitor } : {}) });
++  if (options.homeAssistantRead && options.trustedLanAdmin) {
++    registerHomeAssistantReadRoutes(app, { entryAuthenticator, config: options.homeAssistantRead });
++  }
+   registerAdminWorkspaceRoutes(app, {
+     workspace: adminWorkspaceRepository,
+     repository: chatWorkRepository,
+--- /dev/null
++++ b/apps/gateway/src/homeAssistantRead.ts
+@@ -0,0 +1,59 @@
++import { request } from 'node:https';
++
++const scalar = /^(?:sensor|binary_sensor|weather)\.[a-z0-9_]{1,100}$/u;
++const authString = /^[A-Za-z0-9_.-]{10,4096}$/u;
++const datetime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
++const weather = new Set(['clear-night','cloudy','exceptional','fog','hail','lightning','lightning-rainy','partlycloudy','pouring','rainy','snowy','snowy-rainy','sunny','windy','windy-variant']);
++const acceptedState = (id: string,s: unknown) => typeof s === 'string' && (
++  s==='unknown'||s==='unavailable' ||
++  (id.startsWith('binary_sensor.') ? ['on','off'].includes(s)
++   : id.startsWith('weather.') ? weather.has(s)
++   : s.length<=40 && /^-?\d+(?:\.\d+)?$/u.test(s) && Number.isFinite(Number(s)))
++);
++const maxBytes = 16384;
++const unavailable = (): ReadResult => ({status:'upstream_unavailable'});
++export type HaScalar = {entity_id?: unknown; state?: unknown; last_updated?: unknown};
++class HaAccessRejected extends Error {}
++export type ReadResult = {status:'not_configured'|'forbidden'|'upstream_unavailable'|'credentials_rejected'} | {status:'ok'; state:string; updatedAt:string; provenance:'ha_reported'};
++export type HaConfig = {origin:string; token:string; entity:string; personRefs:string[]};
++function getState(target: string, token: string): Promise<HaScalar> {
++  return new Promise((resolve,reject)=>{
++    const req=request(target,{method:'GET', headers:{authorization:'Bearer '+token, accept:'application/json'}, signal:AbortSignal.timeout(3000)},(res)=>{
++      if(res.statusCode===401 || res.statusCode===403){
++        res.destroy(); reject(new HaAccessRejected()); return;
++      }
++      if(res.statusCode!==200 || !/^application\/json\b/i.test(res.headers['content-type']??'') || Number(res.headers['content-length'])>maxBytes){
++        res.destroy(); reject(new Error('HA reply rejected')); return;
++      }
++      const chunks: Buffer[]=[];let n=0;
++      res.on('data',b=>{n+=b.length;if(n>maxBytes){res.destroy();reject(new Error('HA reply rejected'));}else chunks.push(b);});
++      res.on('end',()=>{try{resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));}catch(e){reject(e);}});
++      res.on('error',reject);
++    });
++    req.on('error',reject);req.end();
++  });
++}
++// Instantiate only at the trusted Gateway composition boundary. Never merge request params into config.
++export function createHomeAssistantReadOnly(config: HaConfig, read=getState): (personRef: string) => Promise<ReadResult> {
++  let endpoint: string, grant: {entity:string; people:Set<string>}, token: string;
++  try {
++    const url=new URL(config.origin);
++    if(url.protocol!=='https:' || url.username || url.password || url.search || url.hash || url.pathname!=='/' ||
++       !authString.test(config.token??'') || !scalar.test(config.entity??'') ||
++       !Array.isArray(config.personRefs) || !config.personRefs.length ||
++       !config.personRefs.every(v=>typeof v==='string'&&v.length>0)) throw Error();
++    const entity=config.entity;
++    endpoint=new URL('/api/states/'+entity,url).href;
++    grant={entity, people:new Set(config.personRefs)};
++    token=config.token;
++  } catch { return async()=>({status:'not_configured'}); }
++  return async function readStatus(authenticatedPersonRef: string): Promise<ReadResult> {
++    if (!grant.people.has(authenticatedPersonRef)) return {status:'forbidden'};
++    try {
++      const r=await read(endpoint,token);
++      if(r?.entity_id!==grant.entity || !acceptedState(grant.entity,r.state) ||
++         typeof r.last_updated!=='string' || !datetime.test(r.last_updated) || !Number.isFinite(Date.parse(r.last_updated))) return unavailable();
++      return {status:'ok', state:r.state as string, updatedAt:new Date(r.last_updated).toISOString(), provenance:'ha_reported'};
++    } catch(e) { return e instanceof HaAccessRejected ? {status:'credentials_rejected'} : unavailable(); }
++  };
++}
+--- /dev/null
++++ b/apps/gateway/src/homeAssistantReadRoutes.ts
+@@ -0,0 +1,55 @@
++import type { FastifyInstance } from "fastify";
++import { constants } from "node:fs";
++import { open } from "node:fs/promises";
++import { requireEntryRequest, type EntrySessionAuthenticator } from "./entrySessionAuth.js";
++import { GatewayDomainError } from "./service.js";
++import { createHomeAssistantReadOnly, type HaConfig } from "./homeAssistantRead.js";
++
++export type HaBinding = Omit<HaConfig, "token"> & { familyRef: string };
++const credentialPath = "/run/secrets/family_ha_read_token";
++const cleanRef = (s: string | undefined) => !!s && /^[A-Za-z0-9_:-]{1,160}$/u.test(s);
++
++export function configuredHaBinding(env: NodeJS.ProcessEnv): HaBinding | undefined {
++  const { FAMILY_HA_READ_ENABLED: enabled, FAMILY_HA_FAMILY_REF: familyRef,
++    FAMILY_HA_PERSON_REF: personRef, FAMILY_HA_ORIGIN: origin, FAMILY_HA_ENTITY: entity } = env;
++  if (enabled !== "1" || !familyRef || !personRef || !cleanRef(familyRef) || !cleanRef(personRef) || !origin || !entity) return undefined;
++  return { familyRef, personRefs:[personRef], origin, entity };
++}
++
++export async function readHaSecret() {
++  const file = await open(credentialPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
++  try {
++    const st = await file.stat();
++    if (!st.isFile() || st.size < 1 || st.size > 4097 || (st.mode & 0o077) !== 0 || st.uid !== process.getuid?.()) return "";
++    const b = Buffer.alloc(4098);
++    const { bytesRead } = await file.read(b, 0, b.length, 0);
++    return bytesRead <= 4097 ? b.subarray(0, bytesRead).toString("utf8").trim() : "";
++  } finally { await file.close(); }
++}
++
++export function registerHomeAssistantReadRoutes(app: FastifyInstance, input: {
++  entryAuthenticator: EntrySessionAuthenticator;
++  config?: HaBinding | undefined;
++  readSecret?: typeof readHaSecret;
++  createAdapter?: typeof createHomeAssistantReadOnly;
++}) {
++  app.get("/api/v1/admin/home-assistant/readiness", { exposeHeadRoute: false }, async (request, reply) => {
++    reply.header("Cache-Control","no-store");
++    const context = requireEntryRequest(request,input.entryAuthenticator,"family_admin");
++    if(!input.config) return {status:"not_configured"};
++    if (context.family.familyRef !== input.config.familyRef || !input.config.personRefs.includes(context.person.personRef)) {
++      throw new GatewayDomainError("HA_READ_FORBIDDEN",403,"permission",false,"当前入口无权读取家庭设备状态。");
++    }
++    let token: string;
++    try { token = await (input.readSecret ?? readHaSecret)(); }
++    catch { return {status:"credentials_not_configured"}; }
++    if (!/^[A-Za-z0-9_.-]{10,4096}$/u.test(token)) return {status:"credentials_not_configured"};
++    const result = await (input.createAdapter ?? createHomeAssistantReadOnly)({...input.config,token})(context.person.personRef);
++    // HA upstream health is data; only Family authorization failures use HTTP 401/403.
++    if (result.status === "ok") return {status:"connected", observation:{state:result.state,updatedAt:result.updatedAt,provenance:result.provenance}};
++    if (result.status === "forbidden") {
++      throw new GatewayDomainError("HA_READ_FORBIDDEN",403,"permission",false,"当前入口无权读取家庭设备状态。");
++    }
++    return {status: result.status};
++  });
++}
+--- a/apps/gateway/src/index.ts
++++ b/apps/gateway/src/index.ts
+@@ -1,4 +1,5 @@
+ import type { FastifyInstance } from "fastify";
++import { configuredHaBinding } from "./homeAssistantReadRoutes.js";
+ import { loadGatewayExecutionMode, loadGatewayListenerConfig } from "./gatewayExecutionMode.js";
+ import { resolve } from "node:path";
+ import { requireInheritedGatewayDatabaseLock } from "./databaseLock.js";
+@@ -48,6 +49,7 @@
+       ...(config.dshCentralModels ? { dshCentralModels: config.dshCentralModels, legacyDshBindings: config.dshCentralModels.legacyDshBindings } : {}),
+       ...(config.providerCosts ? { providerCosts: config.providerCosts } : {}),
+       ...(config.speakerMonitor ? { speakerMonitor: config.speakerMonitor } : {}),
++      homeAssistantRead: configuredHaBinding(process.env),
+       adminWebEnabled: config.adminWebEnabled,
+     ...(config.trustedLanAdmin === undefined ? {} : { trustedLanAdmin: config.trustedLanAdmin }),
+       ...(config.productionAdminEntryPath === undefined
+--- /dev/null
++++ b/apps/gateway/test/adminHomeAssistant.test.ts
+@@ -0,0 +1,163 @@
++import Fastify from "fastify";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { setWebEntryCookieHeaders, applyWebEntryCookieHeaders } from "../src/webEntryCookies.js";
++import { registerHomeAssistantReadRoutes } from "../src/homeAssistantReadRoutes.js";
++import type { EntrySessionAuthenticator } from "../src/entrySessionAuth.js";
++import { createHomeAssistantReadOnly } from "../src/homeAssistantRead.js";
++import { registerAdminWeb } from "../src/adminWeb.js";
++import { pathToFileURL, fileURLToPath } from "node:url";
++import { join } from "node:path";
++
++const PATH = "/api/v1/admin/home-assistant/readiness";
++const rootDir = fileURLToPath(new URL("../admin-public/", import.meta.url));
++const cardModule = () => import(pathToFileURL(join(rootDir, "admin-home-assistant.js")).href);
++const apiModule = () => import(pathToFileURL(join(rootDir, "admin-api.js")).href);
++const timestamp = "2026-12-06T08:12:30.000Z";
++const connected = (state: string) => ({status:"connected", observation:{state,updatedAt:timestamp,provenance:"ha_reported"}});
++const fixtureBinding = {familyRef:"family:fixture",personRefs:["person:fixture"],origin:"https://ha.fixture.invalid",entity:"sensor.test_fixture"};
++const auth = { authenticate: (ref: string, token: string) => {
++  if (token !== "f".repeat(43)) return {status:"invalid"};
++  if (ref === "entry:expired") return {status:"expired"};
++  if (ref === "entry:revoked") return {status:"device_revoked"};
++  return {status:"authenticated", context: {
++    audience: ref === "entry:personal" ? "personal" : "family_admin",
++    person:{personRef:ref === "entry:foreign-person" ? "person:foreign" : "person:fixture"},
++    family:{familyRef:ref === "entry:foreign-family" ? "family:foreign" : "family:fixture"}
++  }};
++}} as unknown as EntrySessionAuthenticator;
++function cookie(entrySessionRef = "entry:ok") {
++ return setWebEntryCookieHeaders({deviceRef:"device:fixture", deviceCredential:"c".repeat(43),
++   entrySessionRef, entryToken:"f".repeat(43)}, "development").map(value=>value.split(";",1)[0]).join("; ");
++}
++const appList: ReturnType<typeof Fastify>[] = [];
++async function fixture(configured = true) {
++ const app = Fastify();
++ appList.push(app);
++ app.addHook("onRequest", async req=> { applyWebEntryCookieHeaders(req); });
++ const readSecret = vi.fn(async ()=>"fake-fixture-token");
++ const upstream = vi.fn(async (_url: string, _token: string)=>({entity_id:fixtureBinding.entity,state:"12",last_updated:timestamp,attributes:{private:"never-public"}}));
++ registerHomeAssistantReadRoutes(app,{
++   entryAuthenticator: auth, config: configured ? fixtureBinding : undefined, readSecret,
++   createAdapter: cfg=>createHomeAssistantReadOnly(cfg, upstream)
++ });
++ registerAdminWeb(app, "development");
++ await app.ready();
++ return {app,readSecret,upstream};
++}
++afterEach(async()=>{for(const app of appList.splice(0)) await app.close();});
++
++class Element extends EventTarget {
++ tagName: string; children: Element[] = []; private text = ""; hidden = false; disabled = false;
++ constructor(tagName: string) { super(); this.tagName=tagName; }
++ set textContent(s: string) { this.text=s; this.children=[]; }
++ get textContent(): string { return [this.text,...this.children.map(c=>c.textContent)].join(" "); }
++ setAttribute() {}
++ replaceChildren(...children: Element[]) { this.text=""; this.children=children; }
++}
++const doc = {createElement:(tag:string)=>new Element(tag)};
++
++describe("Family Admin Devices / HA (synthetic adapter only, not NAS evidence)",()=>{
++ it("serves the real asset and immutable no-store card slot without credentials",async()=>{
++   const {app}=await fixture();
++   const html = await app.inject("/admin/");
++   expect(html.body).toContain("admin-home-assistant-root");
++   expect(html.body).toContain("admin-speakers-root");
++   const js=await app.inject("/admin/assets/admin-home-assistant.js");
++   expect(js.statusCode).toBe(200);
++   expect(js.headers["cache-control"]).toBe("no-store");
++   expect(js.body).not.toContain(fixtureBinding.origin);
++ });
++ it("renders the same-origin cookie GET through real API -> locked single-entity handler -> card",async()=>{
++   const {app,upstream}=await fixture();
++   const {createAdminApi}=await apiModule();
++   const {createHomeAssistantCard}=await cardModule();
++   const root = new Element("section");
++   const fetchImpl = vi.fn(async (url: string, request: {method:string; headers?: Record<string,string>}) => {
++     expect(Object.keys(request.headers ?? {})).toHaveLength(0);
++     const response = await app.inject({method:"GET", url, headers:{cookie:cookie()}});
++     return new Response(response.body, {status:response.statusCode,headers:{"content-type":"application/json"}});
++   });
++   const card = createHomeAssistantCard({root,api:createAdminApi({cookieSession:true,fetchImpl}),documentRef:doc});
++   await card.ready;
++   expect(fetchImpl).toHaveBeenCalledWith(PATH,expect.objectContaining({method:"GET"}));
++   expect(upstream).toHaveBeenCalledExactlyOnceWith("https://ha.fixture.invalid/api/states/sensor.test_fixture","fake-fixture-token");
++   for(const label of ["单项只读状态","最近上报：12","HA 最后更新"]) expect(root.textContent).toContain(label);
++   for(const privateValue of [fixtureBinding.entity,fixtureBinding.origin,"never-public","fake-fixture-token"]) expect(root.textContent).not.toContain(privateValue);
++   expect(root.children.filter(x=>x.tagName==="button").map(x=>x.textContent)).toEqual(["刷新状态"]);
++   card.destroy(); expect(root.hidden).toBe(true); expect(root.children).toHaveLength(0);
++ });
++ it("does not access credentials or entity for missing, expired, revoked, personal and foreign authentication",async()=>{
++   const {app,upstream,readSecret}=await fixture();
++   for(const [ref,status] of [[null,401],["entry:expired",401],["entry:revoked",403],["entry:personal",403],["entry:foreign-family",403],["entry:foreign-person",403]] as const) {
++     const r=await app.inject({method:"GET",url:PATH,headers:ref?{cookie:cookie(ref)}:{}});
++     expect(r.statusCode).toBe(status);
++   }
++   for(const method of ["HEAD","POST","PUT","DELETE"] as const) {
++     expect((await app.inject({method,url:PATH,headers:{cookie:cookie()}})).statusCode).not.toBe(200);
++   }
++   expect(upstream).not.toHaveBeenCalled();
++   expect(readSecret).not.toHaveBeenCalled();
++ });
++ it("never dials an unconfigured integration or missing credentials and exposes distinct states",async()=>{
++   const off=await fixture(false);
++   const req={method:"GET" as const,url:PATH,headers:{cookie:cookie()}};
++   expect((await off.app.inject(req)).json()).toEqual({status:"not_configured"});
++   expect(off.readSecret).not.toHaveBeenCalled();
++   const on = await fixture();
++   for(const missing of [false,true]) {
++     if(missing) on.readSecret.mockRejectedValueOnce(new Error("private failure"));
++     else on.readSecret.mockResolvedValueOnce("");
++     const r=await on.app.inject(req);
++     expect(r.json()).toEqual({status:"credentials_not_configured"});
++     expect(r.headers["cache-control"]).toBe("no-store");
++   }
++   expect(on.upstream).not.toHaveBeenCalled();
++ });
++ it("distinguishes HA reported unknown and unavailable from transport failure, strips attributes",async()=>{
++   const {app,upstream}=await fixture();
++   const req={method:"GET" as const,url:PATH+"?entity=other&origin=https://untrusted.invalid",headers:{cookie:cookie()}};
++   for(const state of ["unknown","unavailable"]) {
++     upstream.mockResolvedValueOnce({entity_id:fixtureBinding.entity,state,last_updated:timestamp,attributes:{private:"omit"}});
++     expect((await app.inject(req)).json()).toEqual(connected(state));
++   }
++   expect(upstream.mock.calls.every(([url]) => url === "https://ha.fixture.invalid/api/states/sensor.test_fixture")).toBe(true);
++   upstream.mockRejectedValueOnce(new Error("private failure"));
++   expect((await app.inject(req)).json()).toEqual({status:"upstream_unavailable"});
++   upstream.mockResolvedValueOnce({entity_id:"sensor.other",state:"99",last_updated:timestamp,attributes:{private:"omit"}});
++   expect((await app.inject(req)).json()).toEqual({status:"upstream_unavailable"});
++ });
++ it("has separate on-screen feedback and does not render invented or malformed observations",async()=>{
++   const {createHomeAssistantCard,normalizeHomeAssistantResponse}=await cardModule();
++   expect(()=>normalizeHomeAssistantResponse({status:"connected",observation:{...connected("12").observation, provenance:"test_fixture"}})).toThrow();
++   expect(()=>normalizeHomeAssistantResponse(connected("<img>"))).toThrow();
++   const root=new Element("section");
++   const fetch = vi.fn();
++   fetch.mockResolvedValueOnce({status:"not_configured"});
++   const card=createHomeAssistantCard({root,api:{homeAssistantStatus:fetch},documentRef:doc});
++   await card.ready;
++   expect(root.textContent).toContain("尚未连接");
++   for(const [value,label] of [[{status:"credentials_not_configured"},"未配置读取凭证"],[{status:"credentials_rejected"},"未授权读取"],
++     [connected("unknown"),"实体状态未知"],[connected("unavailable"),"实体暂不可用"],[{status:"upstream_unavailable"},"无法读取 Home Assistant"]] as const) {
++     fetch.mockResolvedValueOnce(value);
++     await card.refresh();
++     expect(root.textContent).toContain(label);
++     if (value.status !== "connected") expect(root.textContent).not.toContain(timestamp);
++   }
++   card.destroy();
++ });
++ it("discards prior values on refresh, aborts pending work when leaving and never starts a second fetch", async()=>{
++   const {createHomeAssistantCard}=await cardModule();
++   const root=new Element("section");
++   let resolve!: (value: unknown)=>void; let signal!: AbortSignal;
++   const fetch=vi.fn().mockResolvedValueOnce(connected("42")).mockImplementationOnce((options: {signal: AbortSignal})=>{
++     signal=options.signal; return new Promise(r=>{resolve=r;});
++   });
++   const card=createHomeAssistantCard({root,api:{homeAssistantStatus:fetch},documentRef:doc});
++   await card.ready;
++   const inFlight=card.refresh(); void card.refresh();
++   expect(fetch).toHaveBeenCalledTimes(2); expect(root.textContent).not.toContain("42");
++   card.destroy(); expect(signal.aborted).toBe(true);
++   resolve(connected("43")); await inFlight;
++   expect(root.textContent).not.toContain("43");
++ });
++});
