@@ -1,0 +1,57 @@
+:root {
+  --unified-text: #171915;
+  --unified-paper: #f3f1ea;
+  --unified-surface: #fffef9;
+  --unified-border: #d6d9cf;
+  --unified-green: #294e3c;
+  --unified-green-soft: #dfe8df;
+  --unified-radius: 10px;
+}
+
+.family-unified { margin: 0; color: var(--unified-text); background: var(--unified-paper); }
+.family-unified .admin-shell { width: min(1440px, 100%); padding: 20px clamp(12px, 3vw, 32px) 40px; }
+.family-unified .admin-shell > .brand { display: none; }
+.family-unified [hidden] { display: none !important; }
+.family-topbar {
+  box-sizing: border-box;
+  position: sticky;
+  z-index: 5;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: clamp(12px, 3vw, 34px);
+  min-height: 64px;
+  padding: 8px clamp(12px, 3vw, 32px);
+  background: var(--unified-surface);
+  border-bottom: 1px solid var(--unified-border);
+}
+.family-brand { color: var(--unified-green); font-weight: 730; text-decoration: none; white-space: nowrap; }
+.family-tabs { display: flex; align-items: center; gap: 6px; }
+.family-tab, .family-home-back {
+  min-height: 44px;
+  padding: 7px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--unified-radius);
+  font: inherit;
+  font-weight: 600;
+  color: var(--unified-green);
+  background: transparent;
+  cursor: pointer;
+}
+.family-tab[aria-pressed="true"] { background: var(--unified-green-soft); }
+.family-tab:hover, .family-home-back:hover { border-color: var(--unified-border); }
+.family-unified :focus-visible { outline: 2px solid var(--unified-green); outline-offset: 3px; }
+.family-frame-panel { display: flex; min-height: 0; height: calc(100dvh - 65px); flex-direction: column; }
+.family-frame { display: block; flex: 1; width: 100%; min-height: 0; border: 0; }
+.family-home-back { align-self: start; margin: 4px 12px; }
+.family-unified .admin-page-navigation { padding: 4px; gap: 6px; }
+.family-unified .admin-page-button { min-height: 44px; border-radius: var(--unified-radius); }
+.family-personal-embedded .brand-bar > .brand { display: none; }
+.family-personal-embedded .brand-bar { justify-content: flex-end; min-height: 44px; }
+.family-personal-embedded .ambient { display: none; }
+.family-personal-embedded body { background: var(--unified-paper); }
+@media (max-width: 600px) {
+  .family-topbar { min-height: 60px; }
+  .family-frame-panel { height: calc(100dvh - 61px); }
+  .family-unified .admin-page-navigation { display: flex; flex-wrap: wrap; }
+}
