@@ -3,3 +3,5 @@
 每次实质迭代回写对应仓库和交接；不把未上线候选标成部署，禁止归档凭证、私有测试数据或机器配置。
 
 19:28 迭代：HA 卡片在实际发布源码与已挂载管理页资源的基线上重新对齐，保留 DSH、用量与音箱管理。未配置时不注册读取接口，页面清楚显示未接入。仍是隔离补丁，线上授权配置未启用。
+
+- [Hermes direct/IM parity gate](hermes-channel-parity/HANDOFF.md): read, configure, execute, equivalent confirmation and delivery; isolated acceptance only.
