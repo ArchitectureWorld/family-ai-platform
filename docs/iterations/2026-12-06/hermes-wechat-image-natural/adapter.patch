@@ -1,0 +1,31 @@
+--- adapter.py
++++ adapter.py
+@@ -22,2 +22,3 @@
+ from .private_image_transport import admit_image,handle_image
++from .dm_image import approved_owner_from_contacts,suppress_image_preview
+ 
+@@ -123,2 +124,9 @@
+         if not ready() or not self.bridge:return SendResult(False,error='transport inactive')
++        if suppress_image_preview(content):
++            try:
++                owner=approved_owner_from_contacts(verified_contacts(get_hermes_home()/'agent-wechat-zhuning'))
++            except (OSError,ValueError,TypeError):
++                owner=None
++            if chat_id==owner:
++                content='这次没有生成可发回的 OpenAI 图片。我不会用第三方生图链接代替。'
+         key='hermes-wx-'+hashlib.sha256((chat_id+'\0'+reply_to+'\0'+content).encode()).hexdigest() if reply_to else 'hermes-wx-'+uuid.uuid4().hex
+@@ -160,2 +168,14 @@
+                                         log.warning('Private image terminal state not confirmed: %s',state)
++                                        feedback={
++                                            'generation_unverified':'这次没拿到 OpenAI 图片。我没有改走别的服务。',
++                                            'upload_unverified':'图生成了，但微信上传没确认成功。我没有发送外链。',
++                                            'send_unverified':'图生成了，但微信没有确认送达。',
++                                            'submitted_unverified':'图已提交给微信，但还没有送达回执。'
++                                        }
++                                        try:
++                                            owner=approved_owner_from_contacts(verified_contacts(home))
++                                            if owner==event.sender and event.chat==owner:
++                                                await self.send(owner,feedback[state],reply_to=event.id)
++                                        except (OSError,ValueError,TypeError):
++                                            pass
+                                 self.private_image_task=asyncio.create_task(send_current_image(base,self.bridge,event,at,image_admitted))
