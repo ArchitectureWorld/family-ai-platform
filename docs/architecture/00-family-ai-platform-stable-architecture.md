@@ -1,12 +1,12 @@
 # Family AI Platform 稳定总架构
 
 - 状态：稳定基线
-- 日期：2026-07-21
+- 初版：2026-07-21；跨系统边界复核：2026-12-13
 - 适用仓库：`ArchitectureWorld/family-ai-platform`
 
 ## 1. 产品定义
 
-`family-ai-platform` 是家庭成员、个人助理 Agent、家庭总管、执行 Agent Team 与多类终端之间的统一接入和状态管理平台。
+Family AI Platform（简称 Family AI）是个人 AI 生产体系的上位智能中枢。用户决定目标并授权；个人助理理解意图、拆解任务、协调执行和汇总结果；家庭管家负责家庭共同事务。Gateway 校验身份与授权并按绑定路由，不做自然语言规划。
 
 平台唯一的服务端业务权威是：
 
@@ -21,11 +21,30 @@ Gateway 负责：
 - 个人助理绑定与受控 Agent 路由；
 - Chat / Work 对象与消息管理；
 - 多终端同步；
-- 权限、隐私和设备能力判断；
+- 权限、隐私和入口终端的交互能力判断（不等于生产节点能力登记）；
 - Provider Adapter 调用；
-- 任务、事件、通知和输出分发。
+- 平台任务、事件、通知和输出分发。
 
 Hermes、Codex、OpenClaw Agent Team 等位于 Gateway 后方，不自行承担平台身份、会话和多终端状态权威。
+
+### 1.1 系统分工
+
+| 系统或角色 | 权威范围 | 与 Family AI 的关系 |
+|---|---|---|
+| Manager | 设备、Harness、Agent、软件与插件能力，资源匹配、策略版本、网络代理与版本部署 | Family AI 下级的生产资源与运行环境管理系统。Family AI 面板可作为策略管理入口，不能另存一套生效规则。节点采用同一产品，连接能力按配置启用。 |
+| Tool Hub | 专项工作资产（Skill、程序、规则等）与生产软件集成（插件、Adapter、MCP）两条并列能力线 | 横向提供版本和兼容性定义；Manager 消费发布，不另立发布源。Tool Hub 不派发运行任务。 |
+| AI Super Canvas | 项目画布、Workflow、编辑交互和工作语境 | 保留自身编辑与流程状态，按引用关联 Family Work；科研是 Canvas 项目类型，不是独立平台。 |
+| ME-System | ME-Who 负责个人知识，ME-Brain 负责项目知识与证据 | 只按授权提供必要上下文。平台消息不是长期知识，候选须经审核；Canvas 与 Gateway 均不另建知识权威。 |
+| Harness 与专业软件 | 原生会话和实际执行；业务程序掌握专项任务、依据与交付版本 | 按授权执行并回传可验证引用，不直接改写 Gateway 数据。 |
+| Project Control Tower | 跨仓研发边界、决策与证据索引 | 不参与运行时授权、资源调度或任务队列。 |
+
+### 1.2 一次工作与多次执行
+
+`Work` 是用户持续跟进的事项；`Execution` 是一次执行；`Native Session` 是 Harness 的原生上下文；`Domain Task` 由专业业务程序定义。一个 Work 可以关联多次执行和多个原生会话，关联不等于共用主键、复制历史或转移业务权威。
+
+目标链路：Gateway 验证入口与授权、保存用户请求 → 代理人提出结构化任务 → Gateway 在授权范围内向 Manager 请求匹配，记录所用规则和能力版本 → 受控 Harness 调用专业软件 → 校验执行回执和版本化成果，更新原 Work。独立任务可并行，同一写入目标只允许获准的写入者。断线后先对账；没有执行证据就保留未知状态，不静默换端或重复写入。
+
+这是职责与验收要求，**不是现有 Fleet 联通声明**。现有接口、限制和验收样板见[开发交接](../development/2026-12-13-family-ai-architecture-handoff.md)。
 
 ## 2. 一个平台，一个 Gateway
 
@@ -43,7 +62,9 @@ N 个 Agent / Provider
 
 不按终端、成员、Agent 或 Provider 分裂 Gateway。
 
-错误方式：
+Hermes 可分别承载家庭管家与个人助理的语义处理，按角色使用不同的 Hermes 运行网关或配置。它们是角色运行环境，不是产品 Gateway；Agent Broker 也不是第二个 Chat / Work 后端。
+
+错误方式：按入口或运行环境另建产品 Gateway。
 
 ```text
 Web Gateway
@@ -52,7 +73,7 @@ DIY Gateway
 Hermes Gateway
 ```
 
-正确方式：
+正确方式（逻辑示意，非各终端与 Provider 已交付清单）：
 
 ```text
 Web ───────────┐
@@ -74,7 +95,7 @@ Gateway 必须同时处理多个连接、输入、会话、任务、Provider 调
 不同 Person：并行
 同一 Person 的 Chat 与不同 Work：并行
 不同 Work Conversation：并行
-不同执行任务：并行
+不同执行任务：依赖和写入范围允许时并行
 文件处理、通知和终端输出：并行
 同一连续上下文线程的 Agent 回合：有序
 ```
@@ -111,10 +132,10 @@ Family
     ├── Identities
     ├── EntryBindings
     ├── Devices / DeviceBindings
-    ├── AssistantAssignment
-    ├── HomeChatStream
+    ├── AssistantAssignments
+    ├── HomeChatStreams（按个人 Agent 隔离）
     ├── WorkConversations
-    ├── PersonalMemory
+    ├── 经授权的知识引用（ME-System）
     ├── Tasks
     └── Permissions
 ```
@@ -146,13 +167,13 @@ Device / Connection
 = 用户从哪个设备、入口或连接进入
 
 Chat
-= 一个人唯一的长期日常对话流
+= 个人入口下每个 Person + Agent 组合的长期日常对话流
 
 Work Conversation
 = 一个明确事项的独立工作上下文
 
 Memory
-= 长期事实、偏好、认知和结构化知识
+= ME-System 权威持有的长期知识，区别于平台对话上下文
 
 Provider Session
 = Provider 侧短期连续性缓存，不是真相来源
@@ -167,13 +188,13 @@ Provider Session
 ### 6.1 Chat
 
 ```text
-一个 Person
-一个有效 HomeChatStream
-所有个人终端共享
+同一 Person + 已挂载的同一 Agent
+至多一个有效的个人 HomeChatStream
+该组合在获授权的个人终端间共享
 通过 DailyEpisode 分段归档
 ```
 
-Chat 负责日常、临时、轻量和连续交流。用户不需要新建 Chat、选择 Session 或选择 Agent。
+Chat 负责日常、临时、轻量和连续交流。默认助理可直接进入，切换已挂载的 Agent 时必须切换对应的上下文。
 
 ### 6.2 Work
 
@@ -207,7 +228,7 @@ Work 回流 Chat 时只同步：
 
 ## 7. 原始数据与 Provider 状态
 
-平台数据库中的消息、事件、摘要和结构化上下文是真相来源。
+对平台会话而言，Gateway 持久化的消息、事件、摘要和结构化上下文是真相来源。不能用会话摘要推定原生执行已经成功。
 
 ```text
 Platform Message / Context Store
@@ -245,7 +266,7 @@ DIY Device
 → Terminal Output Adapter
 ```
 
-## 9. 当前 Gateway Foundation 的定位
+## 9. Gateway Foundation 与后续演进
 
 已经合入 `main` 的 Gateway Foundation 提供：
 
@@ -260,7 +281,7 @@ DIY Device
 - 授权、幂等、事务和重启恢复；
 - Docker 本机安全边界和一键验收。
 
-Foundation 是可保留的技术内核，但当前对象：
+Foundation 是技术内核，其早期对象：
 
 ```text
 members
@@ -271,9 +292,11 @@ conversations
 
 属于第一阶段验证模型，不等同于正式的 Family / Person / Identity / EntryBinding / Chat / Work 领域模型。
 
-## 10. 下一开发阶段的前置顺序
+现有主线已在 Foundation 之上实现 Family / Person、双入口、Chat / Work、事件与同步、Member Web，以及可配置的 Agent Broker；源码能力不自动等于生产可用。
 
-在开发正式 Web、iOS、HarmonyOS 或 DIY 业务前，先完成：
+## 10. 终端开发依赖顺序
+
+以下是依赖顺序，不是当前待办清单：
 
 ```text
 Foundation Hardening
@@ -301,4 +324,4 @@ Foundation Hardening
 
 ## 12. 最终稳定结论
 
-> Family AI Platform 采用单实例、模块化单体 Gateway。所有成员、终端、Chat、Work、任务和 Agent 都接入这一唯一业务权威。Gateway 对输入、读取、不同上下文、任务执行、Provider 调用和终端输出进行并发处理，仅在同一个需要连续上下文的 Chat Stream、Work Conversation 或执行资源内部保持有序。平台统一的是身份、状态和领域对象，终端差异化的是交互方式与输出能力。
+> Family AI Platform 采用单实例、模块化单体 Gateway。Gateway 是 Family AI 的身份、授权、Chat / Work、消息和用户可见状态的唯一业务权威。Gateway 对输入、读取、不同上下文、任务执行、Provider 调用和终端输出进行并发处理，仅在同一个需要连续上下文的 Chat Stream、Work Conversation 或执行资源内部保持有序。平台统一的是身份、状态和领域对象，终端差异化的是交互方式与输出能力。

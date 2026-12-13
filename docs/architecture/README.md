@@ -1,6 +1,6 @@
 # Family AI Platform 架构文档
 
-本目录是 `family-ai-platform` 后续开发的**唯一权威架构入口**。
+本目录是 `family-ai-platform` 后续开发的**唯一权威架构入口**。跨仓关系遵循 Project Control Tower 的分工；本仓接口是否存在看源码，是否已启用看相应环境的验收记录。
 
 ## 文档层级
 
@@ -21,19 +21,11 @@
 
 ## 当前开发基线
 
-```text
-main
-└── Gateway Foundation
-    ├── 单 Gateway 容器
-    ├── SQLite
-    ├── 设备 Token Hash 认证
-    ├── Conversation / Message 基础能力
-    ├── Provider Adapter SDK
-    ├── 幂等与事务持久化
-    └── Docker 一键验收
-```
+[2026-12-13 架构交接](../development/2026-12-13-family-ai-architecture-handoff.md)区分源码、待验证的资源调度和验收条件。
 
-Foundation 是消息可靠性与 Provider 接入的技术内核，但当前 `members / devices / conversations` 仍属于 Foundation 阶段的最小模型。下一轮正式开发必须先依据本目录建立 Family、Person、统一身份、Chat / Work 和多终端领域底座，不得直接把验收模型固化为正式产品模型。
+- 已有：单 Gateway、SQLite、Family / Person、双入口、按 Agent 隔离的个人 Chat / Work、Provider Adapter、Agent Broker、可选 Canvas 执行链接与联邦接口。
+- 目标：个人工作台统一呈现聊天、Canvas 项目和 ME 知识；Manager 按授权匹配生产资源，执行结果回到原 Work。
+- 不混用：Foundation 的 `members / devices / conversations` 仅是早期模型，不能替代正式身份和 Chat / Work 对象。Agent 目录、联邦探测和执行链接不是生产设备清单、任务回执或验收结论。
 
 ## 开发规则
 

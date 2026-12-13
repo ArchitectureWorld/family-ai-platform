@@ -1,6 +1,6 @@
 # Family AI Gateway Foundation
 
-`apps/gateway` 是 Family AI Platform 的唯一业务后端和数据权威。当前 `main` 源码包含 Browser Entry Session、移动/网页设备配对、Chat / Work、同步、附件、Member Web、development Preview Admin Web、显式启用的 production Admin Web，以及 Fake/Hermes/Codex Provider Adapter。源码存在、自动化通过、隔离 Preview 通过和正式 `8790` 已部署是四种不同事实；正式运行物仍是旧 Compose/V3/Fake-only 版本。
+`apps/gateway` 是 Family AI Platform 在身份、入口绑定、权限、Chat / Work 和用户可见状态上的唯一业务后端与数据权威。当前 `main` 源码包含 Browser Entry Session、移动/网页设备配对、Chat / Work、同步、附件、Member Web、development Preview Admin Web、显式启用的 production Admin Web，以及 Broker/Fake/Hermes/Codex Provider Adapter。源码存在、自动化通过、隔离 Preview 通过和正式 `8790` 已部署是四种不同事实；[历史运行记录](../../docs/development/2026-08-25-current-platform-truth.md)不能代替当前现场复验。参见[架构交接](../../docs/development/2026-12-13-family-ai-architecture-handoff.md)。
 
 ## 运行边界
 
@@ -9,12 +9,13 @@
 - 数据库：`.runtime/data/gateway.sqlite`；
 - 附件：`.runtime/data/attachments`，与数据库共享持久化 `data` 挂载；
 - 开发 Token：`.runtime/config/device-token`；
-- 数据库只保存 Token 的 SHA-256 Hash；
+- 入口凭证与 Session Token 按 Hash 校验；
 - 容器根文件系统保持只读，只有显式 runtime 数据目录和临时目录可写；
 - 自动测试与 A2–A5 隔离验收只使用 Fake Provider；真实 Provider 调用未纳入自动化或本轮 Preview 证据。
-- Hermes 私密输入默认并显式为 `disabled`：当前 Hermes CLI 只有不安全的
-  `-q <prompt>` 单次调用，因此 Hermes Agent/Profile 仍保留在 catalog 中，
-  但 health 为 offline、invoke 返回 `PROVIDER_UNAVAILABLE` 且不会 spawn。
+- Broker 模式：`BrokerProviderAdapter` 经 Unix socket 调用 [Agent Broker](../agent-broker/src/server.ts)，按既定目标和会话范围调用 Hermes，不是 Manager 的设备匹配接口。
+- 直接 CLI 模式：Hermes 私密输入默认 `disabled`。此 Adapter 不使用不安全的
+  `-q <prompt>` 单次调用。即使 Hermes Agent/Profile 保留在 catalog 中，
+  health 仍为 offline、invoke 返回 `PROVIDER_UNAVAILABLE` 且不会 spawn。
   预留的 `query-stdin-v1` 在 B1b 合入前同样 fail-closed；Codex 继续只从
   stdin 接收 prompt。详见
   [`Provider 私密输入边界设计`](../../docs/superpowers/specs/2026-08-13-provider-private-input-boundary-design.md)。
@@ -30,16 +31,19 @@ Fastify Route
 
 ChatWork Provider Lane
 → Provider Router
-→ Fake / Hermes / Codex Adapter
+→ BrokerProviderAdapter → Agent Broker → Hermes（Broker 模式）
+  或对应的 Fake / CLI Adapter（其他模式）
 ```
 
 当前文件职责：
 
 - `src/app.ts`：应用装配、路由注册和安全错误映射；
 - `src/config.ts`：本机/容器配置、显式 Provider 环境 allowlist 与 runtime catalog；
-- `src/database.ts`：V1–V9 migration、开发 bootstrap 和核心 Repository；
+- `src/database.ts`：V1–V15 migration、开发 bootstrap 和核心 Repository；
 - `src/familyRoutes.ts`、`src/webEntry.ts`、`src/mobilePairing.ts`：家庭、Session 和设备配对边界；
 - `src/chatWorkRoutes.ts`、`src/chatWorkProvider.ts`：Chat/Work 授权、消息与 Agent-scoped Provider Lane；
+- `src/workExecutionLinks.ts`：按已授权的 Work 和选中引用关联 Canvas Workflow，不执行专业任务；
+- `src/federationRoutes.ts`、`src/federationService.ts`、`src/federationRepository.ts`：服务身份、调用者上下文、Agent 授权与受限调用审计；
 - `src/eventStream.ts`、`src/deviceSync.ts`：SSE、补拉和累计 ACK；
 - `src/attachmentRoutes.ts`、`src/attachmentStorage.ts`：分块上传、授权下载与受控文件存储；
 - `src/agentRoutes.ts`、`src/adminWorkspaceRoutes.ts`：成员 Agent 挂载与管理员独立工作区；
@@ -59,7 +63,9 @@ ChatWork Provider Lane
 
 ## API
 
-公开协议按职责分组：`/api/v1/web-entry/*`、`/api/v1/mobile/*`、`/api/v1/chat*`、`/api/v1/work-conversations*`、`/api/v1/attachments/*`、`/api/v1/events/*`、`/api/v1/sync/*`、`/api/v1/admin/*`，另保留 Foundation conversation API。除 `/health` 和静态入口外均先验证对应 audience 的 Entry Session/Device 权限；Cookie 写请求还要求同源元数据和 `X-Family-AI-Web-Request: 1`。Admin Session 不自动获得 Personal 正文权限。
+公开协议按职责分组：`/api/v1/web-entry/*`、`/api/v1/mobile/*`、`/api/v1/chat*`、`/api/v1/work-conversations*`、`/api/v1/attachments/*`、`/api/v1/events/*`、`/api/v1/sync/*`、`/api/v1/admin/*`，另保留 Foundation conversation API。访问个人或管理业务对象时校验对应 audience 的 Entry Session/Device 权限；Cookie 写请求还要求同源元数据和 `X-Family-AI-Web-Request: 1`。Admin Session 不自动获得 Personal 正文权限。
+
+联邦接口 `/api/v1/federation/*` 是服务间边界：`service` 只探测服务身份；`session` 还要验证用户入口，签发调用者上下文；`agents` 与 `invocations` 按当前上下文核权。仅 `canvas` 和 `me` 是现有外部服务类型；不能复用它们的身份替 Manager 派单。联邦调用状态不等于专业软件执行状态。
 
 ## 管理员入口有效期
 

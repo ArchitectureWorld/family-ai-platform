@@ -24,7 +24,7 @@
 → 个人助理 Agent
 ```
 
-家庭管家和个人助理不是同一个角色，也不能仅靠前端按钮临时切换。
+家庭管家和个人助理不是同一个角色，也不能仅靠前端按钮临时切换。`FamilyManagerAssignment` 表示家庭管家的角色分配，不等于管理生产资源的 Manager。管理工作区还须按当前家庭、操作者和 Agent 校验有效的 `admin_agent_assignments` 及运行绑定，见[管理工作区](../../apps/gateway/src/adminWorkspace.ts)。
 
 ## 2. 同一个人，不复制 Person
 
@@ -87,7 +87,7 @@ AssistantAssignment
 
 规则：
 
-- 只归属于 Person；
+- 只归属于 Person；同一人可以挂载多个不同的个人 Agent，至多一个有效默认项。默认项只决定默认路由，不合并历史；
 - 管理员本人也拥有自己的 AssistantAssignment；
 - 新增家庭成员时可以预创建个人助理 Assignment；
 - 预创建 Assignment 不等于管理员可以进入该成员的私人空间。
@@ -190,7 +190,7 @@ personal
 
 - 访问当前 Person 的个人空间；
 - 调用当前 Person 的个人助理；
-- 后续访问自己的 Chat、Work、记忆和任务。
+- 访问授权范围内自己的 Chat、Work 和任务；知识读取按 ME-System 授权范围另行校验。
 
 默认不允许：
 

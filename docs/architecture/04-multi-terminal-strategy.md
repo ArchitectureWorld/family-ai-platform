@@ -7,9 +7,9 @@
 - `1`：统一平台对象、身份、协议、同步、权限和验收标准；
 - `N`：针对不同终端形态的独立交互实现。
 
-当前终端包括：Web、iOS、HarmonyOS 和 DIY Hardware。
+目标终端包括 Web、iOS、HarmonyOS 和 DIY Hardware。以下是产品策略，不是各终端已上线清单。
 
-统一的是 Person、EntryBinding、Device、AssistantAssignment、HomeChatStream、WorkConversation、Message、Event、Memory、Task 和 Permission。
+统一的是 Person、EntryBinding、Device、AssistantAssignment、HomeChatStream、WorkConversation、Message、Event、Task、Permission 及按授权访问知识的方式；知识权威仍在 ME-System。
 
 差异化的是输入方式、输出形式、页面布局、信息密度、设备能力、隐私等级、通知和后台能力。
 
@@ -41,13 +41,12 @@ Gateway 根据设备能力与权限上下文决定输出长度和格式、文件
 
 定位：全功能个人工作台、复杂 Work 主终端、文件处理终端和家庭 AI 管理入口。
 
-一级结构：
+目标导航分两层：
 
-```text
-Chat
-Work
-管理（仅授权成员）
-```
+- 个人工作台：聊天、Canvas 项目、ME 知识。Work 是可跨入口跟进的事项，不另建第四个产品；科研属于 Canvas 项目。
+- 家庭管理：仅授权成员可进入，家居 3D 归此处；进入管理区不自动获得私人正文权限。
+
+已有[私有工作台外壳](../../deploy/family-workbench/shell.mjs)切换个人和家庭管理；[个人页](../../apps/gateway/member-public/index.html)仍为 Chat / Work，支持从 Work 打开超级画板。不能把外壳切换或 ME 联邦接口当成三入口已全部交付。
 
 第一版负责：
 
@@ -107,7 +106,7 @@ device_id
 
 设备本地负责唤醒词、录音、LED / 小屏、按键、网络管理、简单缓存和播放。
 
-平台或局域网服务负责语音识别、TTS、身份解析、Chat / Work、Agent、记忆和设备管理。
+语音识别与 TTS 可由受控服务提供；Gateway 负责身份解析、Chat / Work、Agent 路由与入口设备管理。个人知识仍按 ME-System 授权访问。
 
 接入路径：
 
@@ -223,7 +222,7 @@ Web 是验证完整领域对象和管理关系的最低成本参考终端。移�
 
 ### Chat
 
-- 所有个人终端显示同一个 HomeChatStream；
+- 同一 Person + Agent 的授权个人终端显示同一个 HomeChatStream；
 - 同时输入顺序稳定；
 - DailyEpisode 不破坏连续体验。
 

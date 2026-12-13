@@ -2,7 +2,7 @@
 
 ## 1. 产品模型
 
-个人入口采用两个独立一级对象：
+个人入口采用两个独立的对话领域对象，和工作台导航层级无关：
 
 ```text
 Chat
@@ -15,7 +15,7 @@ Work
 
 Chat 的产品定义：
 
-> 一个人，一个长期存在的个人助理主对话流；所有个人终端共享，并按连续时间段归档。
+> 个人入口按 Person + Agent 隔离长期对话流，同一组合跨授权终端共享，按连续时间段归档。
 
 适用：
 
@@ -30,7 +30,7 @@ Chat 的产品定义：
 
 - 新建 Chat；
 - 选择 Session；
-- 选择 Agent；
+- 每次手动选择 Agent（可沿用获授权的默认项）；
 - 在不同终端维护不同 Chat。
 
 ### 2.1 HomeChatStream
@@ -39,6 +39,8 @@ Chat 的产品定义：
 HomeChatStream
 - home_stream_id
 - person_id
+- agent_ref
+- entry_audience
 - status
 - created_at
 - last_active_at
@@ -46,10 +48,10 @@ HomeChatStream
 
 稳定规则：
 
-- 每个有效 Person 原则上只有一个有效 HomeChatStream；
+- 个人入口下，每个 Person + Agent 组合至多一个有效 HomeChatStream，使用前检查有效挂载；
 - HomeChatStream 归属于 Person，而不是某个具体 Provider；
-- 更换个人助理实现、Agent 或 Provider 不创建新的 HomeChatStream；
-- 每一条消息记录实际 Agent、Provider、设备和入口来源。
+- 更换同一 Agent 的 Provider 不改变流的所有权；切换 Agent 只进入该 Agent 的流，禁止复用另一 Agent 的历史或外部 Session；
+- 消息结合线程与调用记录追溯实际 Agent、Provider、设备和入口来源。唯一性见 [V7 索引](../../apps/gateway/src/database.ts)，读写范围见 [ChatWorkDomainRepository](../../apps/gateway/src/chatWorkDomain.ts)。
 
 ### 2.2 DailyEpisode
 
@@ -108,7 +110,7 @@ Active Context Capsule
 - `Memory Candidates`：等待记忆治理流程处理的信息；
 - `Active Context Capsule`：次日或下次继续对话所需的短期活动上下文。
 
-结构化信息不能全部直接写入长期记忆。
+结构化信息只可作为知识候选，不能由归档自动写入长期记忆。ME-System 管理证据、审核与授权后的知识读取。
 
 ### 3.2 次日上下文
 
@@ -157,6 +159,8 @@ Work 的产品定义：
 WorkConversation
 - conversation_id
 - person_id
+- agent_ref
+- entry_audience
 - title
 - goal
 - summary
@@ -178,6 +182,8 @@ Execution Records
 Confirmations
 Related Project nullable
 ```
+
+`WorkConversation` 是平台跟进事项的对象。Canvas Workflow 和根 Session 通过外部执行链接关联，不接管 Work；解除链接不删除 Work。Provider 回合成功、联邦调用成功、关联画布都不是专业任务完成的证据。参见[工作与执行](./00-family-ai-platform-stable-architecture.md)。
 
 ### 4.2 生命周期
 
@@ -363,7 +369,7 @@ ProviderContextSession
 
 ## 12. 验收原则
 
-- 所有个人终端进入同一个 HomeChatStream；
+- 同一 Person + Agent 的授权个人终端进入同一个 HomeChatStream；不同组合不串流；
 - DailyEpisode 切分不造成对话中断；
 - 原始消息在归档后可追溯；
 - 不同 Work Conversation 不串上下文；
