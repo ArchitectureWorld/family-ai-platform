@@ -35,7 +35,7 @@ Family AI Platform 第一版采用：
 
 只在最小一致性范围内串行，不能锁住整个 Gateway，也不能按 Person 全局串行。
 
-## 3. 处理流水线
+## 3. 目标处理流水线
 
 ```text
 Ingress
@@ -75,7 +75,7 @@ resource:<resource_id>
 
 同一个 HomeChatStream 的输入可以并行到达和落库，但依赖连续上下文的个人助理回合默认有序。
 
-用户不需要等待 Agent 回复才能继续输入：
+目标交互是用户不需要等待 Agent 回复就能继续输入；以下是异步设计，不是当前 HTTP 返回契约：
 
 ```text
 消息接收
@@ -96,7 +96,7 @@ Work Coordinator
 └── OpenClaw Execution
 ```
 
-独立 Execution 并行，汇总阶段再回到 Work Conversation Lane。
+独立 Execution 可并行，汇总阶段再回到原 Work Conversation Lane。这里描述目标并发关系，不表示已通过 Manager 启动这些运行环境。
 
 ### 4.3 资源 Lane
 
@@ -189,7 +189,7 @@ device_sync_cursors
 
 不需要 Kafka 或独立消息队列。
 
-事件至少覆盖：
+目标事件示例（不是现行协议枚举）：
 
 - message.accepted；
 - message.completed；
@@ -201,25 +201,9 @@ device_sync_cursors
 
 ## 8. 幂等和去重
 
-区分两层：
-
-### 8.1 传输幂等
-
-```text
-device_id + idempotency_key
-```
-
-防止同一个设备的 HTTP / 网络重试重复执行。
-
-### 8.2 逻辑消息去重
-
-```text
-person_id + thread_id + client_message_id
-```
-
-防止跨端恢复、离线队列和设备切换产生同一逻辑消息的重复副本。
-
-同一个幂等键用于不同请求内容必须拒绝。
+- **传输幂等**：设备与幂等键只是定位条件，还须先授权，核对会话、Agent 和规范化请求指纹。同键不同请求不得复用结果。
+- **消息重试**：先校验当前身份、设备、入口、线程和 Agent。个人 Chat / Work 以 `threadRef + clientMessageId` 找到原消息后，还要核对发送设备和请求指纹；其他设备即使正文相同也返回 `409 THREAD_MESSAGE_CONFLICT`，不能复用原 Provider 结果。跨端恢复应使用同步协议，而非替原设备重发。
+- **执行重试**：生产任务另需按授权范围、任务幂等键与请求内容去重，写入前核对原生结果。消息去重、Canvas 链接去重或联邦调用状态不能保证专业软件只写一次；未知结果先对账。
 
 ## 9. SQLite 边界
 
@@ -238,24 +222,13 @@ person_id + thread_id + client_message_id
 - 单机故障恢复无法满足要求；
 - 数据规模和查询模型明显超出 SQLite。
 
-## 10. 当前 Foundation 的适用性
+## 10. 当前实现与目标的差距
 
-当前 Foundation 的 `ConversationQueue` 以 `conversationRef` 为键，因此已经实现：
+- [Foundation](../../apps/gateway/src/service.ts) 用 `ConversationQueue` 按 `conversationRef` 排队。
+- [Chat / Work](../../apps/gateway/src/chatWorkMessageService.ts) 先持久化消息，再由 `ThreadLane` 按 `threadRef` 排序 Provider 回合。[消息路由](../../apps/gateway/src/chatWorkRoutes.ts)等待调用结果，正常成功返回 `201`，不是第 6 节的 `202` 示例。
+- [联邦调用](../../apps/gateway/src/federationService.ts) 按产品、家庭、个人、Agent 和本地 Session 组合排队，入队后复核授权。
 
-```text
-不同 Conversation 并行
-同一 Conversation 有序
-```
-
-在单实例 Gateway 阶段方向正确，可以保留。
-
-后续需要做的是：
-
-- 将锁键抽象为 `lane_key / thread_id`；
-- Chat 和 Work 都接入统一 Lane Scheduler；
-- Work 内独立 Execution 不被 Conversation 主 Lane 阻塞；
-- 进程重启后，未完成 Operation 可从数据库恢复；
-- 不为尚未存在的多实例场景提前引入分布式锁。
+进程内排序不等于跨设备排他写入或崩溃后自动续跑。长任务恢复要核对原生执行与持久化回执，不据此引入全局锁。
 
 ## 11. 过载和背压
 

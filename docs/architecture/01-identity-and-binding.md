@@ -4,7 +4,7 @@
 
 本规范定义 Family、Person、外部身份、入口绑定、设备绑定和个人助理分配的边界。
 
-核心目标是：无论用户从 Web、iOS、HarmonyOS、DIY 或后续其他入口进入，Gateway 都解析到同一个 `person_id`，并访问同一份 Chat、Work、记忆和任务状态。
+核心目标是：同一用户经已认证、有效绑定的入口解析到同一个 `person_id`。Gateway 依据当前 audience、设备、Agent 挂载和对象权限判断可访问范围，不因 IM 或 Web 渠道本身增减权限。ME-System 的知识访问仍须独立授权。
 
 ## 2. 核心对象
 
@@ -19,7 +19,7 @@ Family
 - updated_at
 ```
 
-Family 是家庭级数据、共享终端、家庭总管和家庭公共事务的边界。
+Family 是家庭级数据、共享终端、家庭管家和家庭公共事务的边界。
 
 ### 2.2 Person
 
@@ -172,7 +172,7 @@ AssistantAssignment
 
 个人助理是一个长期角色，具体 Agent 与 Provider 可以替换。
 
-因此 HomeChatStream 和 Work Conversation 归属于 Person，不应因更换 Provider 而重新创建。
+个人 HomeChatStream 和 Work Conversation 归属于 Person，按已授权 Agent 隔离。更换同一 Agent 的 Provider 不改变归属；切换 Agent 不自动转移既有上下文。
 
 ## 3. 手机号职责
 

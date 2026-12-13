@@ -1,30 +1,30 @@
 # Family AI Platform
 
-面向家庭成员、家庭管家、个人助理 Agent 和受控设备的统一 AI 接入平台。
+Family AI 是个人 AI 生产体系的上位智能中枢，统一承接用户目标、授权和工作进展。个人助理拆解与汇总个人工作，家庭管家处理家庭共同事务。
+
+[稳定总架构](docs/architecture/00-family-ai-platform-stable-architecture.md) · [跨系统交接与验收边界](docs/development/2026-12-13-family-ai-architecture-handoff.md)
 
 ## 产品定位
 
-本仓库只开发一个产品：**Family AI Platform**。平台唯一的服务端业务权威是 **Family AI Gateway**。
+本仓库只开发一个产品：**Family AI Platform**。**Family AI Gateway** 是平台身份、入口绑定、权限、Chat / Work 和用户可见状态的唯一服务端权威。
 
 ```text
-Web / iOS / HarmonyOS / DIY / Admin
-                    │
-                    ▼
-            Family AI Gateway
-    Family / Person / Entry / Device
-    Chat / Work / 消息 / Agent 路由 / 权限
-                    │
-              gateway.sqlite
-                    │
-          Provider Adapter SDK
-        Hermes / Codex / OpenClaw
+个人入口 / 家庭管理入口（按 audience 隔离）
+    └── Family AI Gateway
+        ├── 身份、Chat / Work、事件和授权记录 → gateway.sqlite
+        ├── Provider Router → Provider Adapter SDK → 按配置调用 Agent
+        └── Work 执行链接 → AI Super Canvas（可选）
 ```
 
-- `apps/gateway`：唯一业务后端与数据权威；
+- `apps/gateway`：Family AI 平台唯一业务后端，负责确定性校验、路由和持久化；
+- `apps/agent-broker`：Broker 模式下调用已配置的 Hermes Agent，不承担资源调度；
 - `apps/gateway/member-public`：同源正式 Member Web 产品工作台；
 - `packages/contracts`：版本化公共协议；
 - `packages/provider-adapter-sdk`：Hermes、Codex 等 Provider 的受控调用边界；
-- iOS、HarmonyOS 和 DIY 入口使用同一 Person、Chat、Work 和同步协议。
+- `deploy/family-workbench`：私有工作台外壳，个人与家庭管理保留独立授权；
+- iOS、HarmonyOS 和 DIY 是共用同一身份与同步协议的目标入口，不表示均已交付。
+
+个人工作台的产品方向是聊天、Canvas 项目和 ME 知识。Manager 负责下层生产资源与运行环境，Tool Hub 提供能力资产，ME-System 管理知识。跨设备资源匹配、执行回执和成果回到原 Work 仍须端到端验收。
 
 Control Center 不再作为独立业务后台演进，而是收敛为 Admin Entry。管理员入口与个人入口共用 Gateway 和 Person，但拥有不同的 Session audience、权限、默认 Agent 和页面体验。
 
@@ -35,6 +35,7 @@ Control Center 不再作为独立业务后台演进，而是收敛为 Admin Entr
 - [`docs/architecture/README.md`](docs/architecture/README.md)
 - [`docs/architecture/00-family-ai-platform-stable-architecture.md`](docs/architecture/00-family-ai-platform-stable-architecture.md)
 - [`docs/architecture/01-identity-and-binding.md`](docs/architecture/01-identity-and-binding.md)
+- [`docs/architecture/01a-family-manager-and-dual-entry.md`](docs/architecture/01a-family-manager-and-dual-entry.md)
 - [`docs/architecture/02-chat-work-domain.md`](docs/architecture/02-chat-work-domain.md)
 - [`docs/architecture/03-single-gateway-concurrency.md`](docs/architecture/03-single-gateway-concurrency.md)
 - [`docs/architecture/04-multi-terminal-strategy.md`](docs/architecture/04-multi-terminal-strategy.md)
@@ -84,7 +85,7 @@ ArchitectureWorld/family-ai-platform-legacy
 
 ## 当前开发阶段与事实分层
 
-Family / Person、双入口、正式 Chat / Work 实时后端和 Member Web 产品工作台已经形成完整闭环：
+Family / Person、双入口、Chat / Work 后端和 Member Web 的源码链路如下，不代表正式部署或跨设备生产验收：
 
 ```text
 Web Device + HttpOnly Personal Entry
@@ -132,7 +133,7 @@ jq empty current-runtime.json
 - Chat 消息选择并转成 Work；
 - IndexedDB 本地投影、离线草稿、SSE 重连和 BroadcastChannel 多标签页通知；
 - 页面刷新与 Gateway 重启后的产品状态恢复。
-- 仅 development 模式开放的 Admin Web 家庭、成员与配对管理预览；
+- development Admin Web 预览与需显式启用的 production Admin Web，二者授权路径不同；
 - 同一局域网可访问的独立 HTTPS 体验入口（不改变 8790 正式服务）。
 
 2026-09-27 的现网基线归并补充了生产 Admin 激活入口与只读音箱设备监测；配置、权限和恢复边界见 [管理员音箱监测](docs/development/2026-09-27-speaker-monitoring.md)。下方按日期记录的旧运行矩阵不代表此次部署后的状态。
@@ -155,11 +156,11 @@ jq empty current-runtime.json
 | development LAN Preview | 是，非正式信任模型 | 是 | 当前监听 `8791/9080/9443`，本轮 HTTPS 旅程未复验 | 不适用；不属于正式 `8790` |
 | 正式 `8790` | 候选发布工具存在 | CI 六项检查通过 | 不等于正式发布 | 旧 Compose 容器、Schema V3、Fake-only；A2–A5 候选未部署 |
 
-正式容器当前为 `family-ai-platform-foundation-gateway-1`，image ID `sha256:00d6a37f…7ce7`，创建于 2026-07-22，loopback health 正常；system/user `family-ai-gateway.service` 均 inactive。最新可重复现场证据见 [`docs/development/2026-08-25-current-platform-truth.md`](docs/development/2026-08-25-current-platform-truth.md)。
+该次检查的正式容器为 `family-ai-platform-foundation-gateway-1`，image ID `sha256:00d6a37f…7ce7`，创建于 2026-07-22，loopback health 正常；system/user `family-ai-gateway.service` 均 inactive。后续历史摘要见 [`docs/development/2026-08-25-current-platform-truth.md`](docs/development/2026-08-25-current-platform-truth.md)。
 
 在后续安全与正式发布 Gate 完成前，不继续 Push Notification、iOS/HarmonyOS、语音或正式 Admin Web 等产品扩展。
 
-iOS Mobile Entry Foundation 仍在 PR #14 中保持 Draft，等待真实 Mac、iPhone 与部署 Gateway 的真机验收。Member Web 和 iOS 共享服务端对象与协议，但保持独立交互实现。
+iOS Mobile Entry Foundation 的历史开发记录见 PR #14；实际交付要以真实 Mac、iPhone 与已部署 Gateway 的真机验收为准。Member Web 和 iOS 共享服务端对象与协议，但保持独立交互实现。
 
 详细阶段记录：
 
